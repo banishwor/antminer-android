@@ -222,10 +222,14 @@ class DashboardViewModel(
         analysisStorage = DailyAnalysisStorageManager(application)
     )
 
-    private val diagnosisCoordinator = com.example.antminerconnectiontest.domain.diagnosis.MinerDiagnosisCoordinator(
-        context = runCatching { application.applicationContext }.getOrNull(),
-        readApi = com.example.antminerconnectiontest.data.api.AntminerReadApiImpl()
-    )
+    private val diagnosisCoordinator = runCatching {
+        com.example.antminerconnectiontest.domain.diagnosis.MinerDiagnosisCoordinator.getInstance(application)
+    }.getOrElse {
+        com.example.antminerconnectiontest.domain.diagnosis.MinerDiagnosisCoordinator(
+            context = null,
+            readApi = com.example.antminerconnectiontest.data.api.AntminerReadApiImpl()
+        )
+    }
 
     fun acknowledgeDiagnosisEvent(eventId: String) {
         diagnosisCoordinator.acknowledge(eventId)
@@ -233,6 +237,10 @@ class DashboardViewModel(
 
     fun dismissDiagnosisPopup() {
         diagnosisCoordinator.dismissPopup()
+    }
+
+    fun refreshNotificationPermission() {
+        diagnosisCoordinator.refreshNotificationPermission()
     }
 
     // Constructor for testing
@@ -503,6 +511,11 @@ class DashboardViewModel(
                 }
                 val activeProf = _uiState.value.activeProfile
                 if (data != null && activeProf != null) {
+                    if (isWifiConnected() && !com.example.antminerconnectiontest.service.MinerDiagnosisService.isRunning) {
+                        runCatching {
+                            com.example.antminerconnectiontest.service.MinerDiagnosisService.start(getApplication())
+                        }
+                    }
                     diagnosisCoordinator.onTelemetry(
                         profile = activeProf,
                         data = data,

@@ -97,6 +97,7 @@ fun HomeScreen(
         com.example.antminerconnectiontest.domain.diagnosis.DiagnosisGuardUiState(),
     onAcknowledgeDiagnosis: (String) -> Unit = {},
     onDismissDiagnosisPopup: () -> Unit = {},
+    onNotificationPermissionChanged: () -> Unit = {},
     onManualRefresh: () -> Unit,
     onOpenMinerSwitcher: () -> Unit,
     onSelectMinerProfile: (MinerProfile) -> Unit,
@@ -398,7 +399,8 @@ fun HomeScreen(
                 com.example.antminerconnectiontest.ui.components.DiagnosisGuardSection(
                     guardState = diagnosisGuard,
                     onAcknowledge = onAcknowledgeDiagnosis,
-                    onDismissPopup = onDismissDiagnosisPopup
+                    onDismissPopup = onDismissDiagnosisPopup,
+                    onNotificationPermissionChanged = onNotificationPermissionChanged
                 )
             }
         }

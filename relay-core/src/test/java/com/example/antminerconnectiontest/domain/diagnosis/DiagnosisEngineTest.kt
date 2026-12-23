@@ -226,4 +226,57 @@ class DiagnosisEngineTest {
         )
         assertTrue(afterBoot.any { it.event.cause == DiagnosisCause.CHIP_ISSUE && it.event.severity == DiagnosisSeverity.CRITICAL })
     }
+
+    @Test
+    fun seedHistory_restoresWithoutReAlertingAndAdvancesSequence() {
+        val engine = DiagnosisEngine()
+        val old = DiagnosisEvent(
+            id = "banishwor.001_HEATING_7",
+            workerKey = "banishwor.001",
+            workerDisplay = "banishwor.001",
+            cause = DiagnosisCause.HEATING,
+            severity = DiagnosisSeverity.WARNING,
+            confidence = DiagnosisConfidence.HIGH,
+            title = "Heating Warning",
+            summary = "Old event",
+            evidenceLines = listOf("Chip temp 76 °C"),
+            suggestedAction = "Check fans",
+            firstSeenMs = 1000L,
+            lastSeenMs = 1000L,
+            recovered = true,
+            recoveredAtMs = 2000L
+        )
+        engine.seedHistory(listOf(old))
+        assertEquals(1, engine.historyFor("banishwor.001").size)
+        assertTrue(engine.activeEventsFor("banishwor.001").isEmpty())
+
+        // Raising a new alert must NOT collide with persisted id suffix _7
+        val raised = engine.evaluate(
+            "banishwor.001", proven,
+            MinerTelemetrySample(10_000L, true, normalSummary(), MinerStats(normalChains(), normalFans(listOf(0, 5800, 5800, 5800)), 0L, 60, 53, 5800), normalPool())
+        )
+        assertEquals(1, raised.size)
+        assertTrue(raised.single().event.id.endsWith("_8"))
+        assertEquals(2, engine.historyFor("banishwor.001").size)
+    }
+
+    @Test
+    fun multiWorker_historiesStayIsolatedOnMismatch() {
+        val engine = DiagnosisEngine()
+        val provenB = LiveIdentity.Verdict(LiveIdentity.Decision.VERIFIED, "banishwor.002")
+        engine.evaluate(
+            "banishwor.001", proven,
+            MinerTelemetrySample(1000L, true, normalSummary(), MinerStats(normalChains(), normalFans(listOf(0, 5800, 5800, 5800)), 0L, 60, 53, 5800), normalPool())
+        )
+        engine.evaluate(
+            "banishwor.002", provenB,
+            MinerTelemetrySample(2000L, true, normalSummary(), MinerStats(normalChains(), normalFans(), 0L, 60, 53, 5800), normalPool("Dead"))
+        )
+        // Mismatch on worker 1 must not pollute or erase worker 1 or worker 2 history
+        assertTrue(engine.evaluate("banishwor.001", mismatched, MinerTelemetrySample(3000L, true, normalSummary())).isEmpty())
+        assertEquals(1, engine.historyFor("banishwor.001").size)
+        assertEquals(1, engine.historyFor("banishwor.002").size)
+        assertEquals(DiagnosisCause.FAN_FAILURE, engine.historyFor("banishwor.001").single().cause)
+        assertEquals(DiagnosisCause.INTERNET_POOL, engine.historyFor("banishwor.002").single().cause)
+    }
 }

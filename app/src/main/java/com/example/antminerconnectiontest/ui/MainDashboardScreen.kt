@@ -280,6 +280,7 @@ fun MainDashboardScreen(
                                 diagnosisGuard = uiState.diagnosisGuard,
                                 onAcknowledgeDiagnosis = viewModel::acknowledgeDiagnosisEvent,
                                 onDismissDiagnosisPopup = viewModel::dismissDiagnosisPopup,
+                                onNotificationPermissionChanged = viewModel::refreshNotificationPermission,
                                 onManualRefresh = viewModel::manualRefresh,
                                 onOpenMinerSwitcher = { viewModel.toggleProfileSwitcher(true) },
                                 onSelectMinerProfile = viewModel::selectSavedProfile,

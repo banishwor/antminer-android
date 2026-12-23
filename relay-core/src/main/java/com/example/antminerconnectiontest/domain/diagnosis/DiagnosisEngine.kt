@@ -100,6 +100,30 @@ class DiagnosisEngine(
         return states[key]?.history?.toList().orEmpty()
     }
 
+    /** Returns combined history across every tracked worker (most recent first). */
+    fun allHistory(): List<DiagnosisEvent> =
+        states.values.flatMap { it.history }.sortedByDescending { it.lastSeenMs }
+
+    /** Seeds persisted history on startup without re-emitting alerts or active popups. */
+    fun seedHistory(events: List<DiagnosisEvent>) {
+        if (events.isEmpty()) return
+        val grouped = events.groupBy { it.workerKey }
+        for ((key, list) in grouped) {
+            if (key.isBlank()) continue
+            val sample = list.first()
+            val state = states.getOrPut(key) { MinerState(sample.workerDisplay.ifBlank { key }) }
+            val existingIds = state.history.map { it.id }.toSet()
+            val merged = (state.history.toList() + list.filterNot { it.id in existingIds })
+                .sortedByDescending { it.lastSeenMs }
+                .take(maxHistoryPerMiner)
+            state.history.clear()
+            state.history.addAll(merged)
+            // Advance seq beyond any persisted event ID suffix to avoid collisions.
+            val maxSeq = merged.mapNotNull { it.id.substringAfterLast('_').toLongOrNull() }.maxOrNull() ?: 0L
+            if (maxSeq > state.seq) state.seq = maxSeq
+        }
+    }
+
     fun acknowledge(workerName: String, eventId: String) {
         val key = MinerMerge.normalizeWorkerName(workerName)
         val state = states[key] ?: return

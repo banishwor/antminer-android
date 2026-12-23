@@ -38,6 +38,11 @@
             android:foregroundServiceType="dataSync"
             android:exported="false" />
 
+        <service
+            android:name=".service.MinerDiagnosisService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
+
         <!-- Serves the downloaded update APK (cacheDir/updates only)
              to the system installer. -->
         <provider

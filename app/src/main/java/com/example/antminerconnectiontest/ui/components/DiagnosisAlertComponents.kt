@@ -1,11 +1,16 @@
 package com.example.antminerconnectiontest.ui.components
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -19,28 +24,52 @@ import com.example.antminerconnectiontest.domain.diagnosis.DiagnosisSeverity
 
 /**
  * Compact honest guard status strip, persistent unacknowledged diagnosis
- * banner, expandable event history list, and modal popup card on Home.
+ * banner, expandable event history list, runtime POST_NOTIFICATIONS prompt,
+ * and modal popup card on Home.
  */
 @Composable
 fun DiagnosisGuardSection(
     guardState: DiagnosisGuardUiState,
     onAcknowledge: (String) -> Unit,
     onDismissPopup: () -> Unit,
+    onNotificationPermissionChanged: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var historyExpanded by remember { mutableStateOf(false) }
+    var promptedNotifPermission by rememberSaveable { mutableStateOf(false) }
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        onNotificationPermissionChanged()
+    }
+
+    // Prompt once automatically on Android 13+ when the guard first becomes active.
+    LaunchedEffect(guardState.isActive, guardState.notificationsAllowed) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            guardState.isActive &&
+            !guardState.notificationsAllowed &&
+            !promptedNotifPermission
+        ) {
+            promptedNotifPermission = true
+            permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Honest guard status indicator (Active on Wi-Fi vs Paused)
+        // Honest guard status indicator (Active on Wi-Fi vs Paused vs Notifications off)
         Surface(
-            color = if (guardState.isActive) {
-                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-            } else {
-                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+            color = when {
+                guardState.isActive && !guardState.notificationsAllowed ->
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f)
+                guardState.isActive ->
+                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                else ->
+                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
             },
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier
@@ -58,9 +87,25 @@ fun DiagnosisGuardSection(
                     text = guardState.statusText,
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (guardState.isActive && !guardState.notificationsAllowed) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                     modifier = Modifier.weight(1f)
                 )
+                if (!guardState.notificationsAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    TextButton(
+                        onClick = { permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Text(
+                            text = "Enable",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
                 if (guardState.history.isNotEmpty()) {
                     Text(
                         text = if (historyExpanded) "Hide log (${guardState.history.size})" else "Events (${guardState.history.size})",
