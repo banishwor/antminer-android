@@ -79,48 +79,28 @@ class NetworkScanner(
                     ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
             } ?: return null
             val linkProperties = cm.getLinkProperties(wifiNetwork) ?: return null
-            val ipv4Link = linkProperties.linkAddresses
-                .firstOrNull { la ->
-                    val a = la.address
-                    a is Inet4Address && !a.isLoopbackAddress && !a.isLinkLocalAddress
-                } ?: return null
-            subnetIpsForHost(ipv4Link.address.hostAddress, ipv4Link.prefixLength)
+            val ipv4 = linkProperties.linkAddresses
+                .map { it.address }
+                .filterIsInstance<Inet4Address>()
+                .firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                ?: return null
+            subnetIpsForHost(ipv4.hostAddress)
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun subnetIpsForHost(hostAddress: String?, prefixLength: Int = 24): List<String>? {
-        val parts = hostAddress?.split(".")?.mapNotNull { it.toIntOrNull() } ?: return null
-        if (parts.size != 4 || parts.any { it !in 0..255 }) return null
-        // Cap huge networks (e.g. /16) at /22 (1022 hosts) so mobile scans stay bounded.
-        val effectivePrefix = prefixLength.coerceIn(22, 30)
-        val ipInt = ((parts[0] and 0xFF) shl 24) or
-            ((parts[1] and 0xFF) shl 16) or
-            ((parts[2] and 0xFF) shl 8) or
-            (parts[3] and 0xFF)
-        val hostBits = 32 - effectivePrefix
-        val mask = if (effectivePrefix == 0) 0 else (-1 shl hostBits)
-        val network = ipInt and mask
-        val broadcast = network or mask.inv()
-        val self = ipInt
-        val result = ArrayList<String>((broadcast - network - 1).coerceAtLeast(0))
-        var addr = network + 1
-        while (addr < broadcast) {
-            if (addr != self) {
-                result.add(
-                    "${(addr ushr 24) and 0xFF}.${(addr ushr 16) and 0xFF}.${(addr ushr 8) and 0xFF}.${addr and 0xFF}"
-                )
-            }
-            addr++
-        }
-        return result
+    private fun subnetIpsForHost(hostAddress: String?): List<String>? {
+        val parts = hostAddress?.split(".") ?: return null
+        if (parts.size != 4) return null
+        val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
+        return (1..254).map { "$prefix.$it" }
     }
 
     /**
-     * Fallback: derive the candidate range from network interfaces when no
+     * Fallback: derive the candidate /24 range from network interfaces when no
      * Wi-Fi link properties are available. Skips interfaces that are clearly
-     * not the LAN (VPN tunnels, cellular data).
+     * not the LAN (VPN tunnels, cellular data). Does not assume 192.168.1.x.
      */
     fun getLocalSubnetIps(): List<String> {
         val nonLanPrefixes = listOf("tun", "ppp", "rmnet", "ccmni", "ipsec", "v4-", "wg", "usb", "rndis", "dummy")
@@ -134,7 +114,7 @@ class NetworkScanner(
                 for (ifAddr in iface.interfaceAddresses) {
                     val addr = ifAddr.address
                     if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
-                        val ips = subnetIpsForHost(addr.hostAddress, ifAddr.networkPrefixLength.toInt())
+                        val ips = subnetIpsForHost(addr.hostAddress)
                         if (!ips.isNullOrEmpty()) return ips
                     }
                 }
@@ -143,12 +123,7 @@ class NetworkScanner(
             // Fallback to 192.168.1.1..254 if interfaces cannot be queried
         }
 
-        if (ipList.isEmpty()) {
-            for (i in 1..254) {
-                ipList.add("192.168.1.$i")
-            }
-        }
-        return ipList
+        return (1..254).map { "192.168.1.$it" }
     }
 
     /**
@@ -249,18 +224,19 @@ class NetworkScanner(
         val targetWorker = workerName.trim().lowercase()
         val semaphore = Semaphore(32)
         val resolvedIp = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val scanJob = SupervisorJob(currentCoroutineContext()[Job])
 
-        coroutineScope {
-            val jobs = mutableListOf<Job>()
-            for (ip in candidateIps) {
-                jobs += launch {
+        try {
+            val scope = CoroutineScope(coroutineContext + scanJob)
+            val jobs = candidateIps.map { ip ->
+                scope.launch {
                     semaphore.withPermit {
                         if (resolvedIp.get() != null) return@withPermit
                         if (probe.isHttpReachable(ip, timeoutMs = 450)) {
                             val worker = detector.fetchWorkerName(ip, username, password)
                             if (worker != null && worker.trim().lowercase() == targetWorker) {
                                 if (resolvedIp.compareAndSet(null, ip)) {
-                                    jobs.forEach { it.cancel() }
+                                    scanJob.cancel()
                                 }
                             }
                         }
@@ -268,6 +244,8 @@ class NetworkScanner(
                 }
             }
             jobs.forEach { it.join() }
+        } finally {
+            scanJob.cancel()
         }
         resolvedIp.get()
     }

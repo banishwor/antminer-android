@@ -370,6 +370,21 @@ class RelayEngine(
         return sheetId
     }
 
+    /**
+     * Background auto-connect (v0.1.9): the same known-miner pass the
+     * foreground ViewModel runs, so a phone that has never saved a local
+     * profile still connects when it joins a site Wi-Fi with the app
+     * closed. Only fleet machines WITHOUT a saved profile are probed
+     * here — saved profiles are already polled by the relay loop itself
+     * (with identity resolution via [resolveSheetId]), so probing them
+     * again would only double the traffic. Verified machines are
+     * appended to the stored profiles (credentials encrypted at rest by
+     * the [RelayStorage] implementation, never uploaded), and the loop
+     * that follows polls and uploads them in the same cycle, subject to
+     * the cross-user guard. Machines that reject the default credentials
+     * are skipped here — the foreground pass surfaces them as
+     * "needs password" cards when the app is opened.
+     */
     private suspend fun backgroundAutoConnect(fleet: List<RemoteMinerSnapshot>) {
         if (fleet.isEmpty()) return
         try {
@@ -404,13 +419,16 @@ class RelayEngine(
                             }
                         }
                         ProbeClass.DIFFERENT_KNOWN_MACHINE -> {
+                            // A different known fleet machine lives at
+                            // this IP now: claim it here instead, unless
+                            // it was saved in the meantime.
                             val resolvedNorm = MinerMerge.normalizeWorkerName(result.workerName)
                             val other = candidates.firstOrNull { it.identity == resolvedNorm }
                             if (other != null && claimedIdentities.add(resolvedNorm)) {
                                 discoveredProfiles += profileFor(other, ip, result)
                             }
                         }
-                        else -> Unit
+                        else -> Unit // Unknown / unverified / needs password: never added from the background.
                     }
                     break
                 }
@@ -432,7 +450,8 @@ class RelayEngine(
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Best-effort per cycle; the next cycle retries with a fresh candidate set.
+            // Best-effort per cycle (v0.3.1: no per-cycle stack dump);
+            // the next cycle retries with a fresh candidate set.
         }
     }
 
@@ -453,6 +472,16 @@ class RelayEngine(
         cachedModel = result.modelName ?: candidate.snapshot?.model?.ifBlank { null }
     )
 
+    /**
+     * One-shot per engine start, best-effort: ask the endpoint to drop
+     * this user's legacy duplicate rows — the same machines under old
+     * per-device UUID ids (selection in [RelayUpload.legacyDuplicateIds])
+     * — now that uploads carry the worker identity. Failures (an older
+     * endpoint without delete support) are ignored by design. The fleet
+     * fetched at the top of the cycle is reused; when it is empty
+     * (fetch failed) the heal is skipped this start. Returns true only
+     * when healing ran against a non-empty fleet and succeeded.
+     */
     private suspend fun healLegacyDuplicates(
         config: CloudSyncConfig,
         canonicalIds: List<String>,

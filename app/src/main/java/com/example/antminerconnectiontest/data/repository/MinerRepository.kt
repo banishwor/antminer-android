@@ -218,7 +218,7 @@ class MinerRepository(
                                 "${profile.host} to confirm it is ${profile.workerName.trim()} — showing remote data instead"
                     }
                     if (!isCurrentGeneration(generation, profile.id)) {
-                        return@withContext Result.failure(
+                        return@supervisorScope Result.failure(
                             IllegalStateException("Refresh superseded by a miner switch")
                         )
                     }

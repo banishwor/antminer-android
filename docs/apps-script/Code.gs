@@ -11,13 +11,17 @@
  *   POST { user, mode: "upsert", miners: [ row, ... ] }
  *     -> { status: "success", count }
  *        UPSERT: one row per (user, id) — both matched case-insensitively.
- *        Field-level merge: omitted/blank extended fields preserve the
- *        existing row's non-blank values so a partial/background write
- *        never wipes richer telemetry. lastUpdated is stamped server-side.
+ *        A write replaces the existing row for that machine id — omitted
+ *        telemetry fields are written as "" (clear-to-unknown) so stale
+ *        temps/fans/health/chains never look current under a fresh
+ *        lastUpdated timestamp. lastUpdated is stamped here, server-side.
  *
  *   POST { user, action: "deleteRows", ids: [ ... ] }
  *     -> { status: "success", count }
  *        Deletes the caller's OWN rows with the given ids (case-insensitive).
+ *        The app uses this to heal legacy duplicates: rows a machine
+ *        accumulated under a per-device profile UUID in app versions
+ *        before v0.1.5, and old worker rows after a tap-to-rename.
  *
  * Sheet layout ("Miners" tab, header row 1) — 26 columns. The first
  * ten are the original v0.1.x layout and NEVER move; the extended
@@ -29,19 +33,44 @@
  *   poolWorker | poolStatus | acceptedShares | rejectedShares |
  *   health | chainsJson
  *
+ * Packed columns (single-cell encodings the client decodes):
+ *   fans       comma-separated RPMs in fan order, e.g. "5910,5880,2400"
+ *   health     4 chars, 1 = healthy / 0 = not, order: hashrate,
+ *              network, fans, temperature — e.g. "1101"
+ *   chainsJson compact JSON array, one object per hash board:
+ *              {"i","rate","ideal","freq","asics","status","chipMax",
+ *               "chipMin","pcbMax","pcbMin","hw"}
+ * An empty cell always means "unknown" (the miner didn't report it, or
+ * the row was written by an older app version).
+ *
+ * Header migration: a live sheet created by an older script version
+ * has only the original 10 headers. On every request this script
+ * fills in any MISSING header cells with the full header set (it never
+ * overwrites, moves or deletes an existing header or data cell), and
+ * reads tolerate short rows — a row with only 10 cells reads its
+ * extended fields as "" (unknown). Existing data is never disturbed.
+ *
+ * Optional "Grants" tab (header row 1): owner | viewer
+ *   A row means: <viewer> may see <owner>'s miners in Remote View.
+ *
+ * Master users (MASTER_USERS below, default: "Master") can view
+ * EVERYONE's miners in Remote View — no Grants rows needed.
+ *
  * Concurrency & safety:
  *   - All writes (upsert/delete/header migration) run under LockService
  *     so concurrent phones/relays cannot duplicate rows or shift indices.
- *   - String cells starting with =, +, -, @ are escaped against formula
- *     injection.
- *   - Text identifier columns (id, nickname, ip, poolWorker, firmware,
- *     model, fans, health) preserve leading zeros / dotted strings.
- *   - chainsJson values over 49,900 chars are guarded so one oversized
- *     cell cannot exceed Sheets' 50,000-char limit and abort the batch.
+ *   - Text columns (id, health, firmware, etc.) are formatted with
+ *     setNumberFormat('@') BEFORE writing so values like "1101" and
+ *     "1.10" round-trip verbatim without storing a literal apostrophe.
+ *   - String cells starting with =, +, -, @, tab, or CR are escaped
+ *     against Google Sheets formula injection.
+ *   - chainsJson values over 49,900 chars are cleared to "" so one
+ *     oversized cell cannot exceed Sheets' 50,000-char limit and abort
+ *     the batch.
  *
  * Deploy: paste into the Apps Script project bound to the spreadsheet,
- * then Deploy -> Manage deployments -> Edit -> New version -> Deploy
- * (execute as Me, access: Anyone). Redeploying keeps the same /exec URL.
+ * then Deploy -> Web app (execute as Me, access: Anyone). The app talks
+ * to the /exec URL; redeploying a new version keeps the same URL.
  */
 
 var MINERS_SHEET = 'Miners';
@@ -56,11 +85,8 @@ var HEADERS = ['user', 'id', 'nickname', 'ip', 'hashrate5s', 'avgHashrate',
                'poolUrl', 'poolWorker', 'poolStatus', 'acceptedShares',
                'rejectedShares', 'health', 'chainsJson'];
 
-var TEXT_COLUMNS = {
-  user: true, id: true, nickname: true, ip: true, model: true,
-  firmware: true, fans: true, poolUrl: true, poolWorker: true,
-  poolStatus: true, health: true
-};
+// 1-based column indices that must preserve exact text ("001", "1.10", "1101").
+var TEXT_COLUMN_INDICES = [1, 2, 3, 4, 9, 11, 12, 19, 20, 21, 22, 25];
 
 function withLock_(fn) {
   var lock = LockService.getScriptLock();
@@ -87,7 +113,8 @@ function minersSheet_() {
 /**
  * Extends the header row to the full HEADERS set, in place: any header
  * cell that is blank gets the header for its position. Existing header
- * text is never overwritten.
+ * text is never overwritten — the original ten columns keep their
+ * positions, so a pre-v0.1.6 sheet migrates by gaining columns 11–26.
  */
 function ensureHeaders_(sheet) {
   if (sheet.getLastRow() === 0) {
@@ -110,12 +137,21 @@ function ensureHeaders_(sheet) {
   }
 }
 
+/** Ensures text identifier/packed columns on a target row use plain-text format ('@'). */
+function formatTextCells_(sheet, rowIndex) {
+  for (var i = 0; i < TEXT_COLUMN_INDICES.length; i++) {
+    sheet.getRange(rowIndex, TEXT_COLUMN_INDICES[i]).setNumberFormat('@');
+  }
+}
+
 function readRows_(sheet) {
   var values = sheet.getDataRange().getValues();
   var rows = [];
   for (var i = 1; i < values.length; i++) {
     var r = values[i];
     var row = {};
+    // Short rows (written before the extended columns existed) read
+    // their missing trailing cells as "" — unknown, never an error.
     for (var c = 0; c < HEADERS.length; c++) {
       var v = c < r.length ? r[c] : '';
       row[HEADERS[c]] = (v === undefined || v === null) ? '' : v;
@@ -243,58 +279,24 @@ function val_(v) {
   return (v === undefined || v === null) ? '' : v;
 }
 
-/** True when a value is genuinely present (not null, undefined, or blank string). */
-function isPresent_(v) {
-  if (v === undefined || v === null) return false;
-  if (typeof v === 'string') return v.trim() !== '';
-  return true;
-}
-
 /**
- * Field-level merge helper: keeps the incoming value when present,
- * otherwise preserves the existing row's value so partial polls never
- * wipe richer telemetry from another writer.
+ * Escapes Google Sheets formula-injection prefixes (=, +, -, @, tab, CR)
+ * ONLY. Plain text identifiers like "1101" or "1.10" are preserved verbatim
+ * by setting setNumberFormat('@') on those columns before writing — never
+ * by prepending a literal apostrophe that setValues() would store as data.
  */
-function mergeField_(incoming, existingVal) {
-  if (isPresent_(incoming)) return incoming;
-  return existingVal !== undefined && existingVal !== null ? existingVal : '';
-}
-
-/**
- * Neutralizes Google Sheets formula injection (=, +, -, @) and prevents
- * numeric-looking identifiers (e.g. "001", "1.10") from being coerced to numbers.
- */
-function safeCell_(colName, value) {
-  if (value === undefined || value === null || value === '') return '';
-  if (typeof value === 'string') {
-    var s = value;
-    if (/^[=+\-@\t\r]/.test(s)) {
-      return "'" + s;
-    }
-    if (TEXT_COLUMNS[colName] && /^[0-9]+(\.[0-9]+)?$/.test(s.trim())) {
-      return "'" + s;
-    }
-    return s;
-  }
-  if (TEXT_COLUMNS[colName]) {
-    var asText = String(value);
-    if (/^[=+\-@\t\r]/.test(asText) || /^[0-9]+(\.[0-9]+)?$/.test(asText.trim())) {
-      return "'" + asText;
-    }
-    return asText;
+function sanitizeFormula_(value) {
+  if (typeof value === 'string' && /^[=+\-@\t\r]/.test(value)) {
+    return "'" + value;
   }
   return value;
 }
 
-/** Merge a positive-reading numeric field: treat 0/blank as "unknown" when merging onto a richer row. */
-function mergePositive_(incoming, existingVal) {
-  var num = Number(incoming);
-  if (isPresent_(incoming) && !isNaN(num) && num > 0) return num;
-  if (isPresent_(existingVal)) return existingVal;
-  return isPresent_(incoming) ? incoming : '';
-}
-
-/** One row per (user, id) case-insensitively: field-level merge in place, append when new. */
+/**
+ * One row per (user, id) matched case-insensitively: replace in place,
+ * append only when new. Omitted/blank telemetry fields are cleared to ""
+ * (unknown) rather than keeping stale values under a fresh lastUpdated.
+ */
 function upsertRows_(user, miners) {
   var sheet = minersSheet_();
   var rows = readRows_(sheet);
@@ -310,54 +312,58 @@ function upsertRows_(user, miners) {
     var id = String(m.id || '').trim();
     if (!id) return; // never write an identity-less row
 
-    var key = rowKey_(user, id);
-    var existing = byKey[key];
-    var prev = existing || {};
-
-    var incomingChains = val_(m.chainsJson);
-    if (typeof incomingChains === 'string' && incomingChains.length > MAX_CELL_CHARS) {
-      incomingChains = ''; // guard against 50,000-char Sheets cell limit
+    var chainsJson = val_(m.chainsJson);
+    if (typeof chainsJson === 'string' && chainsJson.length > MAX_CELL_CHARS) {
+      chainsJson = ''; // guard against 50,000-char Sheets cell limit
     }
 
+    // Fields the client omits (unknown readings, or a pre-v0.1.6 client)
+    // are written as "" — the cell is cleared to "unknown" rather than
+    // keeping a stale value from an earlier, richer write.
     var rec = {
       user: user,
       id: id,
-      nickname: mergeField_(m.nickname, prev.nickname),
-      ip: mergeField_(m.ip, prev.ip),
-      hashrate5s: mergeField_(val_(m.hashrate5s), prev.hashrate5s),
-      avgHashrate: mergeField_(val_(m.avgHashrate), prev.avgHashrate),
-      maxTemp: mergePositive_(val_(m.maxTemp), prev.maxTemp),
-      maxFan: mergePositive_(val_(m.maxFan), prev.maxFan),
-      status: mergeField_(m.status, prev.status || 'Online'),
+      nickname: m.nickname || '',
+      ip: m.ip || '',
+      hashrate5s: val_(m.hashrate5s),
+      avgHashrate: val_(m.avgHashrate),
+      maxTemp: val_(m.maxTemp),
+      maxFan: val_(m.maxFan),
+      status: m.status || 'Online',
       lastUpdated: now,
-      model: mergeField_(m.model, prev.model),
-      firmware: mergeField_(m.firmware, prev.firmware),
-      uptimeSec: mergeField_(val_(m.uptimeSec), prev.uptimeSec),
-      hwErrors: mergeField_(val_(m.hwErrors), prev.hwErrors),
-      hashrate30m: mergeField_(val_(m.hashrate30m), prev.hashrate30m),
-      idealHashrate: mergeField_(val_(m.idealHashrate), prev.idealHashrate),
-      maxChipTemp: mergePositive_(val_(m.maxChipTemp), prev.maxChipTemp),
-      maxPcbTemp: mergePositive_(val_(m.maxPcbTemp), prev.maxPcbTemp),
-      fans: mergeField_(m.fans, prev.fans),
-      poolUrl: mergeField_(m.poolUrl, prev.poolUrl),
-      poolWorker: mergeField_(m.poolWorker, prev.poolWorker),
-      poolStatus: mergeField_(m.poolStatus, prev.poolStatus),
-      acceptedShares: mergeField_(val_(m.acceptedShares), prev.acceptedShares),
-      rejectedShares: mergeField_(val_(m.rejectedShares), prev.rejectedShares),
-      health: mergeField_(m.health, prev.health),
-      chainsJson: mergeField_(incomingChains, prev.chainsJson)
+      model: m.model || '',
+      firmware: m.firmware || '',
+      uptimeSec: val_(m.uptimeSec),
+      hwErrors: val_(m.hwErrors),
+      hashrate30m: val_(m.hashrate30m),
+      idealHashrate: val_(m.idealHashrate),
+      maxChipTemp: val_(m.maxChipTemp),
+      maxPcbTemp: val_(m.maxPcbTemp),
+      fans: m.fans || '',
+      poolUrl: m.poolUrl || '',
+      poolWorker: m.poolWorker || '',
+      poolStatus: m.poolStatus || '',
+      acceptedShares: val_(m.acceptedShares),
+      rejectedShares: val_(m.rejectedShares),
+      health: m.health || '',
+      chainsJson: chainsJson
     };
 
-    var values = HEADERS.map(function (h) { return safeCell_(h, rec[h]); });
+    var values = HEADERS.map(function (h) { return sanitizeFormula_(rec[h]); });
+    var key = rowKey_(user, id);
+    var existing = byKey[key];
+    var targetRow;
     if (existing) {
-      sheet.getRange(existing._rowIndex, 1, 1, HEADERS.length).setValues([values]);
-      rec._rowIndex = existing._rowIndex;
-      byKey[key] = rec;
+      targetRow = existing._rowIndex;
     } else {
-      sheet.appendRow(values);
-      rec._rowIndex = sheet.getLastRow();
-      byKey[key] = rec;
+      targetRow = Math.max(sheet.getLastRow() + 1, 2);
+      byKey[key] = { _rowIndex: targetRow };
     }
+    // Set plain-text format ('@') BEFORE setValues so "1101" (health),
+    // "1.10" (firmware), and "001" (id) round-trip verbatim without
+    // numeric coercion or a literal leading apostrophe.
+    formatTextCells_(sheet, targetRow);
+    sheet.getRange(targetRow, 1, 1, HEADERS.length).setValues([values]);
     count++;
   });
   return count;

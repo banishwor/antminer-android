@@ -34,6 +34,11 @@ class MinerRelayService : Service() {
         const val CHANNEL_ID = "antminer_cloud_relay_channel"
         const val NOTIFICATION_ID = 1001
 
+        /** True while the foreground relay service loop is actually alive in this process. */
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
         fun start(context: Context) {
             val intent = Intent(context, MinerRelayService::class.java)
             try {
@@ -65,6 +70,7 @@ class MinerRelayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        isRunning = true
         val notification = buildNotification("⚡ Antminer Cloud Relay Active • Preparing sync...")
         startForeground(NOTIFICATION_ID, notification)
 
@@ -76,6 +82,7 @@ class MinerRelayService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15/16 enforces a 6h/24h runtime cap on dataSync FGS.
         // Stop cleanly instead of crashing when the cap expires.
+        isRunning = false
         engineJob?.cancel()
         stopSelf(startId)
     }
@@ -144,6 +151,7 @@ class MinerRelayService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         super.onDestroy()
         engineJob?.cancel()
         serviceScope.cancel()

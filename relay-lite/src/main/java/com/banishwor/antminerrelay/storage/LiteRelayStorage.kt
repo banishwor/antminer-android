@@ -44,12 +44,11 @@ class LiteRelayStorage(context: Context) : RelayStorage {
         private const val KEY_DOWNLOAD_REMOTE = "cloud_download_remote_enabled"
         private const val KEY_BG_SERVICE = "cloud_bg_service_enabled"
         private val PROFILE_LOCK = Any()
+        @Volatile
+        private var lastDecryptFailed: Boolean = false
     }
 
     // --- Profiles ------------------------------------------------------------
-
-    @Volatile
-    private var lastDecryptFailed: Boolean = false
 
     override fun loadSavedProfiles(): List<MinerProfile> = synchronized(PROFILE_LOCK) {
         val stored = prefs.getString(KEY_PROFILES, null) ?: run {

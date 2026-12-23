@@ -56,6 +56,8 @@ class MinerStorageManager(context: Context) : RelayStorage {
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
         private val PROFILE_LOCK = Any()
+        @Volatile
+        private var lastDecryptFailed: Boolean = false
     }
 
     // --- Credential encryption (Android Keystore, AES-256-GCM) ---------------
@@ -98,9 +100,6 @@ class MinerStorageManager(context: Context) : RelayStorage {
     internal fun isEncryptedPayload(value: String?): Boolean {
         return value != null && value.startsWith(ENCRYPTED_PREFIX)
     }
-
-    @Volatile
-    private var lastDecryptFailed: Boolean = false
 
     override fun loadSavedProfiles(): List<MinerProfile> = synchronized(PROFILE_LOCK) {
         val stored = prefs.getString(KEY_PROFILES, null) ?: run {

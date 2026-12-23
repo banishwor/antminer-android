@@ -818,10 +818,10 @@ class DashboardViewModel(
         runAutoConnect()
 
         // 3. Upload local miners — only when the Relay switch is ON,
-        //    connected to Wi-Fi, and the background MinerRelayService is NOT
-        //    already handling uploads (single writer prevents stripped
-        //    foreground snapshots from racing the 24/7 relay service).
-        if (cfg.isSyncEnabled && !cfg.isBackgroundServiceEnabled && isWifiConnected()) {
+        //    connected to Wi-Fi, and MinerRelayService is NOT actually
+        //    running right now (avoids stale sheet if the service stopped
+        //    or timed out while avoiding duplicate concurrent uploads).
+        if (cfg.isSyncEnabled && !com.example.antminerconnectiontest.service.MinerRelayService.isRunning && isWifiConnected()) {
             val localProfiles = profileManager.savedProfiles.value
             val currentData = repository.dashboardData.value
             val isLocalOnline = currentData?.isOnline == true
