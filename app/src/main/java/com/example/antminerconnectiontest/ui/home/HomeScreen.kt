@@ -93,6 +93,10 @@ fun HomeScreen(
     identityMismatch: com.example.antminerconnectiontest.domain.model.LiveIdentity.Mismatch? = null,
     onUseNewWorkerName: (() -> Unit)? = null,
     identityRenameMessage: String? = null,
+    diagnosisGuard: com.example.antminerconnectiontest.domain.diagnosis.DiagnosisGuardUiState =
+        com.example.antminerconnectiontest.domain.diagnosis.DiagnosisGuardUiState(),
+    onAcknowledgeDiagnosis: (String) -> Unit = {},
+    onDismissDiagnosisPopup: () -> Unit = {},
     onManualRefresh: () -> Unit,
     onOpenMinerSwitcher: () -> Unit,
     onSelectMinerProfile: (MinerProfile) -> Unit,
@@ -387,6 +391,15 @@ fun HomeScreen(
                         AlertBanner(alert = alert)
                     }
                 }
+            }
+
+            // Early-warning diagnosis guard (on Wi-Fi, proven worker identity only).
+            if (profile != null || diagnosisGuard.popupEvent != null) {
+                com.example.antminerconnectiontest.ui.components.DiagnosisGuardSection(
+                    guardState = diagnosisGuard,
+                    onAcknowledge = onAcknowledgeDiagnosis,
+                    onDismissPopup = onDismissDiagnosisPopup
+                )
             }
         }
 
