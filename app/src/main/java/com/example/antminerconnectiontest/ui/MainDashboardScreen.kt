@@ -519,22 +519,29 @@ fun MainDashboardScreen(
             // unchanged; exiting is the screen's one button.
             MainRoute.RELAY_ONLY -> {
                 val relayOn = uiState.cloudConfig.isSyncEnabled
+                val cloudConfigured = uiState.cloudConfig.userName.isNotBlank() &&
+                    uiState.cloudConfig.webhookUrl.isNotBlank()
+                val hasRelayError = !uiState.relayLastError.isNullOrBlank()
                 val relayMinerLines = uiState.savedProfiles.map { profile ->
                     val worker = profile.workerName.trim()
                     val rate = uiState.minerHashrates[profile.id] ?: 0.0
                     val activeOnline = activeProfile?.id == profile.id &&
                         uiState.dashboardData?.isOnline == true
+                    val reachable = activeOnline || rate > 0.0
                     val state = when {
-                        !relayOn -> RelayMinerState.OFFLINE
+                        !relayOn || !cloudConfigured -> RelayMinerState.OFFLINE
                         worker.isBlank() -> RelayMinerState.WAITING
-                        activeOnline || rate > 0.0 -> RelayMinerState.UPLOADING
+                        reachable && !hasRelayError -> RelayMinerState.UPLOADING
+                        reachable && hasRelayError -> RelayMinerState.WAITING
                         else -> RelayMinerState.OFFLINE
                     }
                     RelayMinerLine(
                         name = worker.ifBlank { profile.displayName },
                         detail = profile.host + when {
                             !relayOn -> " · relay off"
-                            state == RelayMinerState.UPLOADING -> " · connected"
+                            !cloudConfigured -> " · not set up"
+                            state == RelayMinerState.UPLOADING -> " · uploading"
+                            reachable && hasRelayError -> " · connected (upload failing)"
                             state == RelayMinerState.WAITING -> " · worker name unknown — upload deferred"
                             else -> " · not reachable"
                         },

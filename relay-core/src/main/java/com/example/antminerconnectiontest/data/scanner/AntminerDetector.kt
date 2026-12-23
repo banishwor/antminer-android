@@ -54,10 +54,14 @@ class AntminerDetector(
 
                 when {
                     code == 401 && (authHeader.contains("antMiner", ignoreCase = true) || authHeader.contains("Digest", ignoreCase = true)) -> {
-                        // Quick check if default root/root works
                         val rootCheck = client.fetchEndpoint(ip, "root", "root", "/cgi-bin/get_system_info.cgi")
                         if (rootCheck is ConnectionResult.Success) {
-                            DiscoveryStatus.CONFIRMED_ANTMINER
+                            val body = rootCheck.responseBody
+                            if (body.contains("minertype", ignoreCase = true) || body.contains("antminer", ignoreCase = true)) {
+                                DiscoveryStatus.CONFIRMED_ANTMINER
+                            } else {
+                                DiscoveryStatus.UNSUPPORTED_DEVICE
+                            }
                         } else {
                             DiscoveryStatus.POSSIBLE_ANTMINER_AUTH_REQUIRED
                         }
@@ -73,6 +77,8 @@ class AntminerDetector(
                     else -> DiscoveryStatus.UNSUPPORTED_DEVICE
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_: Exception) {
             DiscoveryStatus.OFFLINE
         }
@@ -106,10 +112,14 @@ class AntminerDetector(
                 val info = try {
                     AntminerJsonParsers.parseSystemInfo(result.responseBody)
                 } catch (_: Exception) { null }
+                val looksLikeMiner = info != null &&
+                    (result.responseBody.contains("minertype", ignoreCase = true) ||
+                        result.responseBody.contains("miner_type", ignoreCase = true) ||
+                        result.responseBody.contains("antminer", ignoreCase = true))
+                if (!looksLikeMiner) continue
                 val model = info?.minerType?.ifBlank { "Antminer" } ?: "Antminer"
                 val mac = info?.mac.orEmpty()
 
-                // Fetch pools to capture the permanent workerName (e.g. banishwor.001)
                 val poolRes = client.fetchEndpoint(
                     rawIp = ip,
                     username = username.ifBlank { "root" },
@@ -118,7 +128,9 @@ class AntminerDetector(
                 )
                 val worker = if (poolRes is ConnectionResult.Success) {
                     try {
-                        AntminerJsonParsers.parsePools(poolRes.responseBody).firstOrNull()?.user
+                        com.example.antminerconnectiontest.domain.model.LiveIdentity.poolWorker(
+                            AntminerJsonParsers.parsePools(poolRes.responseBody)
+                        )
                     } catch (_: Exception) { null }
                 } else null
 
@@ -144,7 +156,7 @@ class AntminerDetector(
             if (res is ConnectionResult.Success) {
                 try {
                     val pools = AntminerJsonParsers.parsePools(res.responseBody)
-                    val user = pools.firstOrNull()?.user
+                    val user = com.example.antminerconnectiontest.domain.model.LiveIdentity.poolWorker(pools)
                     if (!user.isNullOrBlank()) return@withContext user
                 } catch (_: Exception) {}
             }

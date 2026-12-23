@@ -209,6 +209,23 @@ class RelayUploadTest {
     }
 
     @Test
+    fun filterUploadable_usesLatestTimestampOwnerAndIgnoresBlankOwner() {
+        // Older row owned by alice (or blank user) must not block the newer
+        // owner bob — agrees with MinerMerge.dedupeSnapshots / AutoConnect.
+        val fleet = listOf(
+            snapshot(user = "alice", id = "banishwor.001", lastUpdated = "2026-09-01T10:00:00Z"),
+            snapshot(user = "bob", id = "banishwor.001", lastUpdated = "2026-09-02T10:00:00Z"),
+            snapshot(user = "", id = "banishwor.002", lastUpdated = "2026-09-01T10:00:00Z")
+        )
+        val uploads = listOf(
+            snapshot(id = "banishwor.001"),
+            snapshot(id = "banishwor.002")
+        )
+        assertEquals(listOf("banishwor.001", "banishwor.002"), RelayUpload.filterUploadable(uploads, "bob", fleet).map { it.id })
+        assertEquals(listOf("banishwor.002"), RelayUpload.filterUploadable(uploads, "alice", fleet).map { it.id })
+    }
+
+    @Test
     fun renameCleanupIds_realRename_returnsOldWorkersSheetId() {
         // v0.5.6: banishwor.001 renamed to bani009.001 — the old row is
         // the ghost to delete (trimmed, case preserved).

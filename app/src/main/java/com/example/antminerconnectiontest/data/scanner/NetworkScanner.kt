@@ -98,13 +98,12 @@ class NetworkScanner(
     }
 
     /**
-     * Fallback: derive the candidate range from network interfaces when no
+     * Fallback: derive the candidate /24 range from network interfaces when no
      * Wi-Fi link properties are available. Skips interfaces that are clearly
      * not the LAN (VPN tunnels, cellular data). Does not assume 192.168.1.x.
      */
     fun getLocalSubnetIps(): List<String> {
-        val ipList = mutableListOf<String>()
-        val nonLanPrefixes = listOf("tun", "ppp", "rmnet", "ccmni", "ipsec", "v4-")
+        val nonLanPrefixes = listOf("tun", "ppp", "rmnet", "ccmni", "ipsec", "v4-", "wg", "usb", "rndis", "dummy")
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces()
             while (interfaces.hasMoreElements()) {
@@ -112,20 +111,11 @@ class NetworkScanner(
                 if (iface.isLoopback || !iface.isUp) continue
                 if (nonLanPrefixes.any { iface.name.startsWith(it) }) continue
 
-                val addresses = iface.inetAddresses
-                while (addresses.hasMoreElements()) {
-                    val addr = addresses.nextElement()
+                for (ifAddr in iface.interfaceAddresses) {
+                    val addr = ifAddr.address
                     if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
-                        val hostAddress = addr.hostAddress ?: continue
-                        val parts = hostAddress.split(".")
-                        if (parts.size == 4) {
-                            val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
-                            // Scan hosts 1..254 on the /24 subnet
-                            for (i in 1..254) {
-                                ipList.add("$prefix.$i")
-                            }
-                            return ipList
-                        }
+                        val ips = subnetIpsForHost(addr.hostAddress)
+                        if (!ips.isNullOrEmpty()) return ips
                     }
                 }
             }
@@ -133,12 +123,7 @@ class NetworkScanner(
             // Fallback to 192.168.1.1..254 if interfaces cannot be queried
         }
 
-        if (ipList.isEmpty()) {
-            for (i in 1..254) {
-                ipList.add("192.168.1.$i")
-            }
-        }
-        return ipList
+        return (1..254).map { "192.168.1.$it" }
     }
 
     /**
@@ -238,27 +223,30 @@ class NetworkScanner(
         if (workerName.isBlank()) return@withContext null
         val targetWorker = workerName.trim().lowercase()
         val semaphore = Semaphore(32)
-        var resolvedIp: String? = null
+        val resolvedIp = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val scanJob = SupervisorJob(currentCoroutineContext()[Job])
 
-        coroutineScope {
+        try {
+            val scope = CoroutineScope(coroutineContext + scanJob)
             val jobs = candidateIps.map { ip ->
-                launch {
+                scope.launch {
                     semaphore.withPermit {
-                        if (resolvedIp != null) return@withPermit
+                        if (resolvedIp.get() != null) return@withPermit
                         if (probe.isHttpReachable(ip, timeoutMs = 450)) {
                             val worker = detector.fetchWorkerName(ip, username, password)
                             if (worker != null && worker.trim().lowercase() == targetWorker) {
-                                resolvedIp = ip
-                                this@coroutineScope.cancel()
+                                if (resolvedIp.compareAndSet(null, ip)) {
+                                    scanJob.cancel()
+                                }
                             }
                         }
                     }
                 }
             }
-            try {
-                jobs.joinAll()
-            } catch (_: CancellationException) {}
+            jobs.forEach { it.join() }
+        } finally {
+            scanJob.cancel()
         }
-        resolvedIp
+        resolvedIp.get()
     }
 }

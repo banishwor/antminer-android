@@ -31,7 +31,7 @@ object RelayUpload {
      * the name is blank — the machine's identity is not known yet.
      */
     fun sheetIdForWorkerName(workerName: String?): String? =
-        workerName?.trim()?.takeIf { it.isNotBlank() }
+        workerName?.trim()?.takeIf { it.isNotBlank() && !MinerMerge.isDeviceId(it) }
 
     /**
      * The sheet id for a saved profile, or null when the profile does
@@ -61,7 +61,6 @@ object RelayUpload {
         val byIdentity = LinkedHashMap<String, RemoteMinerSnapshot>()
         for (snapshot in snapshots) {
             val id = sheetIdForWorkerName(snapshot.id) ?: continue
-            if (MinerMerge.isDeviceId(id)) continue
             byIdentity[MinerMerge.normalizeWorkerName(id)] = snapshot.copy(id = id, nickname = id)
         }
         return byIdentity.values.toList()
@@ -83,6 +82,10 @@ object RelayUpload {
      * trimmed + case-insensitively. When the fleet is unknown (no fetch
      * has succeeded yet) every snapshot passes — the guard engages from
      * the first successful fetch on, exactly like duplicate healing.
+     *
+     * Uses [MinerMerge.dedupeSnapshots] so ownership agrees with
+     * AutoConnect and MinerMerge (latest timestamp wins). Rows with a
+     * blank owner are ignored rather than blocking all uploaders.
      */
     fun filterUploadable(
         snapshots: List<RemoteMinerSnapshot>,
@@ -92,12 +95,11 @@ object RelayUpload {
         val user = relayUser.trim().lowercase()
         if (user.isBlank() || fleet.isEmpty()) return snapshots
         val ownerByIdentity = HashMap<String, String>()
-        for (row in fleet) {
+        for (row in MinerMerge.dedupeSnapshots(fleet)) {
             val identity = MinerMerge.workerIdentity(row) ?: continue
-            // First row wins for an identity: dedupe order is sheet
-            // order, and any row proves the machine already has an owner.
-            if (identity !in ownerByIdentity) {
-                ownerByIdentity[identity] = row.user.trim().lowercase()
+            val owner = row.user.trim().lowercase()
+            if (owner.isNotBlank()) {
+                ownerByIdentity[identity] = owner
             }
         }
         if (ownerByIdentity.isEmpty()) return snapshots

@@ -8,6 +8,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -89,9 +93,11 @@ fun RelayOnlyScreen(
     // Keep the displayed upload state fresh while this screen sits
     // open: re-read the relay's persisted report periodically. This
     // only reads state — it changes no sync or polling cadence.
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(15_000L)
+            nowMs = System.currentTimeMillis()
             onRefreshStatus()
         }
     }
@@ -102,7 +108,7 @@ fun RelayOnlyScreen(
         relayEnabled = relayEnabled,
         minersEmpty = miners.isEmpty(),
         lastUploadAtMs = lastUploadAtMs,
-        nowMs = System.currentTimeMillis()
+        nowMs = nowMs
     )
     val isRelaying = visible.statusWord == "Relaying"
 

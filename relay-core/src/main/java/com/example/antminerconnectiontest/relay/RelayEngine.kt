@@ -56,6 +56,10 @@ class RelayEngine(
     /** Legacy-duplicate healing runs once per engine start (best-effort). */
     private var legacyHealDone = false
 
+    /** Last successfully fetched fleet used to keep the cross-user guard active during transient GET outages. */
+    @Volatile
+    private var lastKnownFleet: List<RemoteMinerSnapshot> = emptyList()
+
     /**
      * Runs the relay loop on [scope] until the returned job is
      * cancelled: one cycle, then a [intervalMs] pause, forever. A
@@ -89,11 +93,14 @@ class RelayEngine(
                     "Paused upload • Wi-Fi connection required for local miners"
                 )
             } else {
-                // Fetch the fleet first (v0.1.9): it feeds
-                // the background auto-connect candidate set
-                // and the cross-user upload guard below.
-                val fleet = cloudSync.fetchRemoteMiners(config.webhookUrl, config.userName)
-                    .getOrNull()?.miners ?: emptyList()
+                val fleetRes = cloudSync.fetchRemoteMiners(config.webhookUrl, config.userName)
+                val fleet = if (fleetRes.isSuccess) {
+                    val fetched = fleetRes.getOrNull()?.miners ?: emptyList()
+                    lastKnownFleet = fetched
+                    fetched
+                } else {
+                    lastKnownFleet
+                }
 
                 // Background auto-connect: a phone that has
                 // never saved a local profile still connects
@@ -125,40 +132,13 @@ class RelayEngine(
                         val summary = summaryRes.getOrNull()
 
                         if (summaryRes.isSuccess && summary != null) {
-                            val statsRes = readApi.getStats(profile)
-                            val stats = statsRes.getOrNull()
-                            // Pools + system info feed the
-                            // extended telemetry (v0.1.6) and
-                            // the identity resolution below.
-                            // Best-effort: a failed fetch just
-                            // leaves those fields unknown.
                             val pools = readApi.getPools(profile).getOrNull().orEmpty()
-                            val systemInfo = readApi.getSystemInfo(profile).getOrNull()
-
-                            val rate5s = summary.hashrate5s
-                            val avgRate = if (summary.hashrateAvg > 0.0) summary.hashrateAvg else rate5s
-                            // Unknown when the stats fetch failed:
-                            // upload 0 (unknown), not an invented
-                            // 60 °C / 6000 RPM reading.
-                            val maxTemp = stats?.maxChipTemp ?: 0
-                            val maxFan = stats?.maxFanRpm ?: 0
-
-                            // Identity gate (v0.5.3): the profile's
-                            // address is only a hint — at another site a
-                            // DIFFERENT miner can answer there (private
-                            // IPs repeat across sites). When the profile
-                            // knows its worker, the pools this endpoint
-                            // just returned must prove the answering
-                            // machine IS that worker before any telemetry
-                            // is uploaded or reported under the profile's
-                            // identity; an unproven poll is deferred and
-                            // the profile's own machine counts as not
-                            // answering. A profile that has not learned
-                            // its worker yet resolves it from these same
-                            // pools (see resolveSheetId).
                             val identityVerdict =
                                 LiveIdentity.decide(profile.workerName, pools)
                             val identityProven = identityVerdict.isProven
+
+                            val rate5s = summary.hashrate5s
+                            val avgRate = if (summary.hashrateAvg > 0.0) summary.hashrateAvg else rate5s
 
                             if (!identityProven) {
                                 deferredCount++
@@ -166,22 +146,22 @@ class RelayEngine(
                                     identityVerdict.decision == LiveIdentity.Decision.MISMATCH &&
                                     !identityVerdict.actualWorker.isNullOrBlank()
                                 ) {
-                                    // Proven rename (v0.5.5): the miner
-                                    // answered and proved a different
-                                    // worker — say so honestly instead of
-                                    // "unreachable", and carry the new
-                                    // worker so the UI can offer the
-                                    // tap-to-rename action. Nothing is
-                                    // uploaded under either identity.
                                     mismatchCount++
                                     MinerPollOutcome(
                                         MinerPollState.IDENTITY_MISMATCH,
                                         detail = identityVerdict.actualWorker.orEmpty()
                                     )
                                 } else {
-                                    MinerPollOutcome(MinerPollState.UNREACHABLE)
+                                    MinerPollOutcome(
+                                        MinerPollState.UNREACHABLE,
+                                        detail = "Identity unverified (worker name unreadable)"
+                                    )
                                 }
                             } else if (rate5s > 0.0 || avgRate > 0.0) {
+                                val stats = readApi.getStats(profile).getOrNull()
+                                val systemInfo = readApi.getSystemInfo(profile).getOrNull()
+                                val maxTemp = stats?.maxChipTemp ?: 0
+                                val maxFan = stats?.maxFanRpm ?: 0
                                 outcome = MinerPollOutcome(MinerPollState.CONNECTED, rate5s)
                                 // Machine identity = the worker
                                 // username, resolved before the
@@ -273,10 +253,8 @@ class RelayEngine(
                     val now = sdf.format(Date())
                     val totalTh = uploadable.sumOf { it.hashrate5s }
 
-                    if (uploadRes.isSuccess) {
-                        // The relay's own status report
-                        // (v0.3.0): the relay-only screen
-                        // reads this persisted state.
+                    val uploadedCount = uploadRes.getOrNull() ?: 0
+                    if (uploadRes.isSuccess && uploadedCount > 0) {
                         try {
                             storage.saveRelayStatus(System.currentTimeMillis(), null)
                         } catch (_: Exception) {}
@@ -299,10 +277,15 @@ class RelayEngine(
                             "⚡ Relay: ${uploadable.size} Miners Active • ${String.format(Locale.US, "%.1f", totalTh)} TH/s",
                             "Synced at $now to Google Sheet (${config.userName})$deferredNote$guardNote"
                         )
-                        if (!legacyHealDone) {
-                            legacyHealDone = true
-                            healLegacyDuplicates(config, uploadable.map { it.id }, fleet)
+                        if (!legacyHealDone && fleet.isNotEmpty()) {
+                            legacyHealDone = healLegacyDuplicates(config, uploadable.map { it.id }, fleet)
                         }
+                    } else if (uploadRes.isSuccess) {
+                        // Returned success(0): nothing actually reached the sheet.
+                        listener.onRelayStatus(
+                            "⚡ Relay Standby • Upload Deferred",
+                            "No valid worker-named rows were uploaded this cycle"
+                        )
                     } else {
                         try {
                             storage.saveRelayStatus(
@@ -363,19 +346,23 @@ class RelayEngine(
     ): String? {
         RelayUpload.sheetIdFor(profile)?.let { return it }
         val learned = try {
-            (prefetchedPools ?: readApi.getPools(profile).getOrNull().orEmpty())
-                .firstOrNull { it.user.isNotBlank() }?.user
+            LiveIdentity.poolWorker(prefetchedPools ?: readApi.getPools(profile).getOrNull().orEmpty())
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             null
         }
         val sheetId = RelayUpload.sheetIdForWorkerName(learned) ?: return null
         try {
-            val stored = storage.loadSavedProfiles()
-            if (stored.any { it.id == profile.id && it.workerName.isBlank() }) {
-                storage.saveProfiles(
+            storage.updateProfiles { stored ->
+                if (stored.any { it.id == profile.id && it.workerName.isBlank() }) {
                     stored.map { if (it.id == profile.id) it.copy(workerName = sheetId) else it }
-                )
+                } else {
+                    stored
+                }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             // Persisting the learned identity is best-effort; the
             // in-memory sheetId is still returned for this cycle.
@@ -401,12 +388,16 @@ class RelayEngine(
     private suspend fun backgroundAutoConnect(fleet: List<RemoteMinerSnapshot>) {
         if (fleet.isEmpty()) return
         try {
-            val stored = storage.loadSavedProfiles().toMutableList()
-            val candidates = AutoConnect.buildCandidates(stored, fleet)
+            val initialStored = storage.loadSavedProfiles()
+            val candidates = AutoConnect.buildCandidates(initialStored, fleet)
             val knownIdentities = candidates.mapNotNull {
                 it.identity.takeIf { id -> id.isNotBlank() }
             }.toSet()
-            var changed = false
+            val discoveredProfiles = mutableListOf<MinerProfile>()
+            val claimedIdentities = initialStored
+                .map { MinerMerge.normalizeWorkerName(it.workerName) }
+                .filter { it.isNotBlank() }
+                .toMutableSet()
 
             for (candidate in candidates) {
                 if (candidate.savedProfile != null) continue
@@ -421,8 +412,11 @@ class RelayEngine(
                     }
                     when (AutoConnect.classify(candidate, result.workerName, knownIdentities)) {
                         ProbeClass.MATCH -> {
-                            stored += profileFor(candidate, ip, result)
-                            changed = true
+                            val newProfile = profileFor(candidate, ip, result)
+                            val norm = MinerMerge.normalizeWorkerName(newProfile.workerName)
+                            if (norm.isBlank() || claimedIdentities.add(norm)) {
+                                discoveredProfiles += newProfile
+                            }
                         }
                         ProbeClass.DIFFERENT_KNOWN_MACHINE -> {
                             // A different known fleet machine lives at
@@ -430,9 +424,8 @@ class RelayEngine(
                             // it was saved in the meantime.
                             val resolvedNorm = MinerMerge.normalizeWorkerName(result.workerName)
                             val other = candidates.firstOrNull { it.identity == resolvedNorm }
-                            if (other != null && stored.none { MinerMerge.normalizeWorkerName(it.workerName) == resolvedNorm }) {
-                                stored += profileFor(other, ip, result)
-                                changed = true
+                            if (other != null && claimedIdentities.add(resolvedNorm)) {
+                                discoveredProfiles += profileFor(other, ip, result)
                             }
                         }
                         else -> Unit // Unknown / unverified / needs password: never added from the background.
@@ -441,9 +434,21 @@ class RelayEngine(
                 }
             }
 
-            if (changed) {
-                storage.saveProfiles(stored)
+            if (discoveredProfiles.isNotEmpty()) {
+                storage.updateProfiles { current ->
+                    val existingNorms = current
+                        .map { MinerMerge.normalizeWorkerName(it.workerName) }
+                        .filter { it.isNotBlank() }
+                        .toMutableSet()
+                    val toAdd = discoveredProfiles.filter { profile ->
+                        val norm = MinerMerge.normalizeWorkerName(profile.workerName)
+                        norm.isBlank() || existingNorms.add(norm)
+                    }
+                    if (toAdd.isEmpty()) current else current + toAdd
+                }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             // Best-effort per cycle (v0.3.1: no per-cycle stack dump);
             // the next cycle retries with a fresh candidate set.
@@ -474,21 +479,26 @@ class RelayEngine(
      * — now that uploads carry the worker identity. Failures (an older
      * endpoint without delete support) are ignored by design. The fleet
      * fetched at the top of the cycle is reused; when it is empty
-     * (fetch failed) the heal is skipped this start.
+     * (fetch failed) the heal is skipped this start. Returns true only
+     * when healing ran against a non-empty fleet and succeeded.
      */
     private suspend fun healLegacyDuplicates(
         config: CloudSyncConfig,
         canonicalIds: List<String>,
         fleet: List<RemoteMinerSnapshot>
-    ) {
-        try {
-            if (fleet.isEmpty()) return
+    ): Boolean {
+        return try {
+            if (fleet.isEmpty()) return false
             val duplicateIds = RelayUpload.legacyDuplicateIds(fleet, config.userName, canonicalIds)
-            if (duplicateIds.isNotEmpty()) {
-                cloudSync.deleteRemoteRows(config.webhookUrl, config.userName, duplicateIds)
+            if (duplicateIds.isEmpty()) {
+                true
+            } else {
+                cloudSync.deleteRemoteRows(config.webhookUrl, config.userName, duplicateIds).isSuccess
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
-            // Best-effort by design (see doc above); ignored quietly.
+            false
         }
     }
 

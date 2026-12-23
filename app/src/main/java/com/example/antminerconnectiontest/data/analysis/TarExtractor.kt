@@ -128,13 +128,17 @@ object TarExtractor {
 
     /** Reads one entry's data blocks (plus 512-byte padding) and returns the bytes. */
     private fun readEntryData(input: InputStream, size: Long): ByteArray {
+        val maxMetadataBytes = 1024L * 1024L // 1 MB cap for 'L'/'x' headers
+        if (size < 0L || size > maxMetadataBytes) {
+            throw java.io.IOException("Invalid or oversized tar metadata entry: $size bytes")
+        }
         val out = java.io.ByteArrayOutputStream()
         var remaining = size
         val buffer = ByteArray(8192)
         while (remaining > 0) {
             val toRead = minOf(remaining, buffer.size.toLong()).toInt()
             val read = input.read(buffer, 0, toRead)
-            if (read == -1) break
+            if (read == -1) throw java.io.EOFException("Unexpected end of tar archive")
             out.write(buffer, 0, read)
             remaining -= read
         }
@@ -155,16 +159,22 @@ object TarExtractor {
         }
     }
 
-    /** Extracts the "path" record from pax extended-header data, if present. */
+    /** Extracts the "path" record from pax extended-header data using UTF-8 byte lengths. */
     private fun parsePaxPath(data: ByteArray): String? {
-        val text = String(data, Charsets.UTF_8)
         var index = 0
-        while (index < text.length) {
-            val space = text.indexOf(' ', index)
+        while (index < data.size) {
+            var space = -1
+            for (i in index until data.size) {
+                if (data[i] == ' '.code.toByte()) {
+                    space = i
+                    break
+                }
+            }
             if (space == -1) return null
-            val length = text.substring(index, space).toIntOrNull() ?: return null
-            if (length <= 0 || index + length > text.length) return null
-            val record = text.substring(space + 1, index + length).trim()
+            val lengthStr = String(data, index, space - index, Charsets.UTF_8)
+            val length = lengthStr.toIntOrNull() ?: return null
+            if (length <= 0 || index + length > data.size) return null
+            val record = String(data, space + 1, (index + length) - (space + 1), Charsets.UTF_8).trim()
             if (record.startsWith("path=")) {
                 return record.removePrefix("path=")
             }
@@ -186,7 +196,8 @@ object TarExtractor {
         val str = parseString(buffer, offset, length)
         if (str.isBlank()) return 0L
         return try {
-            str.toLong(8)
+            val parsed = str.toLong(8)
+            if (parsed < 0L) 0L else parsed
         } catch (_: Exception) {
             0L
         }

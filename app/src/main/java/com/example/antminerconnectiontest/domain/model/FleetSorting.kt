@@ -157,7 +157,11 @@ object FleetSorting {
         return FleetRow(
             entry = entry,
             isOnline = online,
-            hashrateTh = if (online) entry.displayHashrateTh else 0.0,
+            hashrateTh = if (online) {
+                entry.localHashrateTh ?: entry.remoteSnapshot?.hashrate5s ?: 0.0
+            } else {
+                0.0
+            },
             lastUpdatedEpochMs = lastUpdatedEpochMs(entry),
             workerName = workerNameOf(entry),
             poolBrand = poolBrand

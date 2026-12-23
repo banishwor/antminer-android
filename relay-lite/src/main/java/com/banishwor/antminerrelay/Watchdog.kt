@@ -56,16 +56,24 @@ object Watchdog {
 class WatchdogReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
-        val storage = LiteRelayStorage(context.applicationContext)
+        val appCtx = context.applicationContext
+        val storage = LiteRelayStorage(appCtx)
         if (!storage.loadCloudConfig().isSyncEnabled) return
 
-        val running = LiteState.isServiceRunning(context)
-        val (_, _, statusUpdatedMs) = LiteState.loadStatus(context)
-        val stale = statusUpdatedMs > 0L &&
-            System.currentTimeMillis() - statusUpdatedMs > Watchdog.STALE_MS
+        val running = LiteState.isServiceRunning(appCtx)
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val lastProgress = maxOf(
+            LiteState.statusUpdatedElapsedMs(appCtx),
+            LiteState.serviceStartedElapsedMs(appCtx)
+        )
+        // If elapsed clock reset (reboot) or progress is older than STALE_MS,
+        // or service never reported a timestamp at all (0L), restart it.
+        val stale = lastProgress <= 0L ||
+            nowElapsed < lastProgress ||
+            nowElapsed - lastProgress > Watchdog.STALE_MS
 
         if (!running || stale) {
-            LiteRelayService.start(context)
+            LiteRelayService.start(appCtx)
         }
     }
 }

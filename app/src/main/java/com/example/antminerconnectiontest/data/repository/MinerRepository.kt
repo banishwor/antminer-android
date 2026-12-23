@@ -131,19 +131,27 @@ class MinerRepository(
      * changes while a fetch is in flight, the stale result is dropped instead
      * of being published over the newly selected miner.
      */
-    suspend fun refreshDashboardData(): Result<MinerDashboardData> {
-        val job = currentCoroutineContext()[Job]
-        if (job != null) inFlightRefreshJobs.add(job)
+    suspend fun refreshDashboardData(): Result<MinerDashboardData> = supervisorScope {
+        val deferred = async(Dispatchers.IO) {
+            refreshMutex.withLock { doRefreshDashboardData() }
+        }
+        inFlightRefreshJobs.add(deferred)
         try {
-            return refreshMutex.withLock { doRefreshDashboardData() }
+            deferred.await()
+        } catch (e: CancellationException) {
+            if (currentCoroutineContext().isActive) {
+                Result.failure(IllegalStateException("Refresh superseded by a miner switch"))
+            } else {
+                throw e
+            }
         } finally {
-            if (job != null) inFlightRefreshJobs.remove(job)
+            inFlightRefreshJobs.remove(deferred)
         }
     }
 
-    private suspend fun doRefreshDashboardData(): Result<MinerDashboardData> = withContext(Dispatchers.IO) {
+    private suspend fun doRefreshDashboardData(): Result<MinerDashboardData> = supervisorScope {
         val profile = _activeProfile.value
-            ?: return@withContext Result.failure(IllegalStateException("No active miner profile"))
+            ?: return@supervisorScope Result.failure(IllegalStateException("No active miner profile"))
         val generation = refreshGeneration
 
         _isRefreshing.value = true
@@ -153,12 +161,12 @@ class MinerRepository(
 
         try {
             // Concurrently fetch all six endpoints
-            val summaryDeferred = async { readApi.getSummary(profile) }
-            val statsDeferred = async { readApi.getStats(profile) }
-            val warningsDeferred = async { readApi.getWarnings(profile) }
-            val chartDeferred = async { readApi.getChart(profile) }
-            val systemInfoDeferred = async { readApi.getSystemInfo(profile) }
-            val poolsDeferred = async { readApi.getPools(profile) }
+            val summaryDeferred = async { runCatching { readApi.getSummary(profile) }.getOrElse { Result.failure(it) } }
+            val statsDeferred = async { runCatching { readApi.getStats(profile) }.getOrElse { Result.failure(it) } }
+            val warningsDeferred = async { runCatching { readApi.getWarnings(profile) }.getOrElse { Result.failure(it) } }
+            val chartDeferred = async { runCatching { readApi.getChart(profile) }.getOrElse { Result.failure(it) } }
+            val systemInfoDeferred = async { runCatching { readApi.getSystemInfo(profile) }.getOrElse { Result.failure(it) } }
+            val poolsDeferred = async { runCatching { readApi.getPools(profile) }.getOrElse { Result.failure(it) } }
 
             val summaryRes = summaryDeferred.await()
             val statsRes = statsDeferred.await()
@@ -210,7 +218,7 @@ class MinerRepository(
                                 "${profile.host} to confirm it is ${profile.workerName.trim()} — showing remote data instead"
                     }
                     if (!isCurrentGeneration(generation, profile.id)) {
-                        return@withContext Result.failure(
+                        return@supervisorScope Result.failure(
                             IllegalStateException("Refresh superseded by a miner switch")
                         )
                     }
@@ -236,13 +244,9 @@ class MinerRepository(
                         partialErrors = listOf(reason)
                     )
                     _dashboardError.value = reason
-                    return@withContext Result.failure(Exception(reason))
+                    return@supervisorScope Result.failure(Exception(reason))
                 }
             }
-
-            // The gate passed (or no identity was expected): no mismatch
-            // stands for this profile.
-            _identityMismatch.value = null
 
             // Fall back to the previously fetched system info when available.
             val sysInfo = sysInfoRes.getOrNull() ?: previousData?.systemInfo
@@ -272,11 +276,13 @@ class MinerRepository(
                 // The user switched miners while this fetch was in flight.
                 // Drop the result: it must never overwrite the new miner's
                 // screen or resurrect the old active profile.
-                return@withContext Result.failure(
+                return@supervisorScope Result.failure(
                     IllegalStateException("Refresh superseded by a miner switch")
                 )
             }
 
+            // Clear mismatch only after proving this generation is still active.
+            _identityMismatch.value = null
             _dashboardData.value = updatedData
             _dashboardError.value = if (isAnySuccess) {
                 null
@@ -285,15 +291,18 @@ class MinerRepository(
             }
 
             if (isAnySuccess) {
-                val firstPoolUser = pools.firstOrNull()?.user
+                val firstPoolUser = LiveIdentity.poolWorker(pools)
                 val mac = sysInfo?.mac
                 if ((profile.workerName.isBlank() && !firstPoolUser.isNullOrBlank()) || (profile.macAddress.isBlank() && !mac.isNullOrBlank())) {
                     val updatedProfile = profile.copy(
                         workerName = if (profile.workerName.isNotBlank()) profile.workerName else (firstPoolUser ?: ""),
                         macAddress = if (profile.macAddress.isNotBlank()) profile.macAddress else (mac ?: "")
                     )
-                    _activeProfile.value = updatedProfile
-                    onProfileAutoUpdated?.invoke(updatedProfile)
+                    if (_activeProfile.compareAndSet(profile, updatedProfile)) {
+                        onProfileAutoUpdated?.invoke(updatedProfile)
+                    } else if (isCurrentGeneration(generation, profile.id)) {
+                        onProfileAutoUpdated?.invoke(updatedProfile)
+                    }
                 }
                 Result.success(updatedData)
             } else {
@@ -388,7 +397,14 @@ class MinerRepository(
 
             // Phase 2: Stream download the archive to temporary storage
             onProgress("Downloading log archive...", 0.35f)
-            tarFile = File(tempSessionDir, archiveName)
+            if (archiveName.isBlank() || archiveName.contains('/') || archiveName.contains('\\') || archiveName.contains("..")) {
+                return@withContext Result.failure(SecurityException("Invalid log archive filename"))
+            }
+            val candidateFile = File(tempSessionDir, archiveName)
+            if (!candidateFile.canonicalPath.startsWith(tempSessionDir.canonicalPath + File.separator)) {
+                return@withContext Result.failure(SecurityException("Invalid log archive path"))
+            }
+            tarFile = candidateFile
             val downloadResult = readApi.downloadLogArchive(
                 profile = profile,
                 archiveName = archiveName,
@@ -425,6 +441,8 @@ class MinerRepository(
 
             onProgress("Analysis complete!", 1.0f)
             Result.success(analyses)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         } finally {

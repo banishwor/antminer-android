@@ -59,9 +59,11 @@ object DailyLogAnalyzer {
         rawDateId: String,
         dateStr: String
     ): DailyMinerAnalysis {
-        val parts = rawDateId.trimStart('/').split('/')
-        val dateDir = if (parts.size >= 2) {
-            File(extractedRoot, "nvdata/${parts[0]}/${parts[1]}")
+        val parts = rawDateId.trimStart('/').split('/').filter { it.isNotBlank() }
+        val dateDir = if (parts.size >= 2 && parts.none { it == ".." || it.contains('\\') }) {
+            val candidate = File(extractedRoot, "nvdata/${parts[0]}/${parts[1]}")
+            val rootCanon = extractedRoot.canonicalPath + File.separator
+            if (candidate.canonicalPath.startsWith(rootCanon)) candidate else findDateDirectory(extractedRoot, dateStr)
         } else {
             findDateDirectory(extractedRoot, dateStr)
         }
