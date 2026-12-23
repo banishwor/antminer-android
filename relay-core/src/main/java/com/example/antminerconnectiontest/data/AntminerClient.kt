@@ -73,55 +73,39 @@ class AntminerClient {
         )
 
         private val SHARED_CONNECTION_POOL = okhttp3.ConnectionPool(4, 30L, TimeUnit.SECONDS)
+        private val SHARED_DISPATCHER = okhttp3.Dispatcher()
 
-        // One OkHttpClient — with its digest-auth cache — per miner credential
-        // set, reused across requests. Previously every request built a new
-        // client with a brand-new, empty auth cache, so the caching
-        // authenticator could never cache anything and every endpoint call
-        // paid a full 401 digest challenge round-trip (6 endpoints per
-        // refresh, every 15 s, forever). Keys live in memory only.
-        private val CLIENT_CACHE = ConcurrentHashMap<String, OkHttpClient>()
-        private const val MAX_CACHED_CLIENTS = 32
+        // Bounded LRU cache sharing one ConnectionPool + Dispatcher so >32 miners
+        // never thrash Digest auth or leak executor thread pools.
+        private const val MAX_CACHED_CLIENTS = 64
+        private val CLIENT_CACHE = object : LinkedHashMap<String, OkHttpClient>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OkHttpClient>?): Boolean {
+                return size > MAX_CACHED_CLIENTS
+            }
+        }
+        private val CACHE_LOCK = Any()
 
         private fun cacheKey(
             cleanIp: String,
             username: String,
             password: String,
             readTimeoutSeconds: Long
-        ): String = "$cleanIp|$username|$password|$readTimeoutSeconds"
+        ): String = "${cleanIp.length}:$cleanIp|${username.length}:$username|${password.length}:$password|$readTimeoutSeconds"
 
-        /**
-         * Evicts the cached client for one credential set (v0.1.2).
-         *
-         * The cached client's digest-auth cache is never invalidated
-         * by the library: in a days-long relay process, a miner reboot
-         * (power cut, long off) changes the miner's digest nonce, and
-         * the cached preemptive digest can then keep failing with 401
-         * — indistinguishable from a wrong password — until the client
-         * is recreated. Evicting on a final AUTHENTICATION_FAILED
-         * result makes the NEXT attempt build a fresh client and run
-         * a clean digest challenge: a miner that still 401s with a
-         * fresh client has a genuinely wrong password.
-         *
-         * Returns true when an entry was actually evicted. Internal:
-         * called from the request paths and exercised by unit tests.
-         */
         internal fun invalidateClient(
             cleanIp: String,
             username: String,
             password: String,
-            readTimeoutSeconds: Long = READ_TIMEOUT_SECONDS
-        ): Boolean =
-            CLIENT_CACHE.remove(cacheKey(cleanIp, username, password, readTimeoutSeconds)) != null
+            readTimeoutSeconds: Long = READ_TIMEOUT_SECONDS,
+            expectedClient: OkHttpClient? = null
+        ): Boolean = synchronized(CACHE_LOCK) {
+            val key = cacheKey(cleanIp, username, password, readTimeoutSeconds)
+            val current = CLIENT_CACHE[key] ?: return@synchronized false
+            if (expectedClient != null && current !== expectedClient) return@synchronized false
+            CLIENT_CACHE.remove(key) != null
+        }
     }
 
-    /**
-     * Returns the shared client for a miner (host + credentials + timeout
-     * profile), creating and caching it on first use.
-     *
-     * Internal (not private) so unit tests can observe the cache /
-     * eviction behaviour; not part of the public API surface.
-     */
     internal fun clientFor(
         cleanIp: String,
         username: String,
@@ -129,8 +113,9 @@ class AntminerClient {
         readTimeoutSeconds: Long = READ_TIMEOUT_SECONDS
     ): OkHttpClient {
         val key = cacheKey(cleanIp, username, password, readTimeoutSeconds)
-        CLIENT_CACHE[key]?.let { return it }
-        if (CLIENT_CACHE.size >= MAX_CACHED_CLIENTS) CLIENT_CACHE.clear()
+        synchronized(CACHE_LOCK) {
+            CLIENT_CACHE[key]?.let { return it }
+        }
 
         val authCache = ConcurrentHashMap<String, CachingAuthenticator>()
         val credentials = Credentials(username, password)
@@ -139,6 +124,7 @@ class AntminerClient {
 
         val client = OkHttpClient.Builder()
             .connectionPool(SHARED_CONNECTION_POOL)
+            .dispatcher(SHARED_DISPATCHER)
             .authenticator(cachingDecorator)
             .addInterceptor(AuthenticationCacheInterceptor(authCache))
             .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -147,7 +133,9 @@ class AntminerClient {
             .followRedirects(true)
             .build()
 
-        return CLIENT_CACHE.putIfAbsent(key, client) ?: client
+        synchronized(CACHE_LOCK) {
+            return CLIENT_CACHE.getOrPut(key) { client }
+        }
     }
 
     /**
@@ -401,6 +389,9 @@ class AntminerClient {
 
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
+                    if (response.code == 401) {
+                        invalidateClient(cleanIp, username, password, readTimeoutSeconds = 120, expectedClient = client)
+                    }
                     return@withContext Result.failure(Exception("HTTP ${response.code}: Failed to download $cleanPath"))
                 }
 
@@ -425,6 +416,7 @@ class AntminerClient {
                 Result.success(destinationFile)
             }
         } catch (e: CancellationException) {
+            if (destinationFile.exists()) destinationFile.delete()
             throw e
         } catch (e: Exception) {
             if (destinationFile.exists()) destinationFile.delete()
@@ -433,10 +425,16 @@ class AntminerClient {
     }
 
     private fun isValidHostOrIp(host: String): Boolean {
-        // Regex for IPv4 with optional port or standard hostname
-        val ipv4Pattern = Regex("^((25[0-5]|(2[0-4]|1\\d|[1-9]|)\\d)\\.?\\b){4}(:\\d{1,5})?$")
-        val hostPattern = Regex("^[a-zA-Z0-9.-]+(:\\d{1,5})?$")
-        return ipv4Pattern.matches(host) || hostPattern.matches(host)
+        val portSeparator = host.lastIndexOf(':')
+        val hostPart = if (portSeparator > 0) host.substring(0, portSeparator) else host
+        val portPart = if (portSeparator > 0) host.substring(portSeparator + 1) else null
+        if (portPart != null) {
+            val port = portPart.toIntOrNull() ?: return false
+            if (port !in 1..65535) return false
+        }
+        val ipv4Pattern = Regex("^(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$")
+        val hostnamePattern = Regex("^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$")
+        return ipv4Pattern.matches(hostPart) || hostnamePattern.matches(hostPart)
     }
 
     private fun handleException(e: Exception, targetUrl: String, startTime: Long): ConnectionResult {

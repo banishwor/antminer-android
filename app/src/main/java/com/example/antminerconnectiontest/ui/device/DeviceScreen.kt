@@ -798,7 +798,7 @@ fun DeviceScreen(
                 val displayMac = if (isMacMasked && mac.length > 8) "${mac.take(5)}••:••:${mac.takeLast(2)}" else mac
                 DeviceInfoRow(
                     label = "MAC Address",
-                    value = displayMac.ifBlank { "00:00:00:00:00:00" },
+                    value = displayMac.ifBlank { "Not reported" },
                     onToggleMask = { isMacMasked = !isMacMasked },
                     isMasked = isMacMasked
                 )
@@ -809,23 +809,23 @@ fun DeviceScreen(
             SettingsPanel(contentPadding = PaddingValues(horizontal = 16.dp)) {
                 DeviceInfoRow("IP Address", sys?.ip?.ifBlank { profile.host } ?: profile.host)
                 DeviceInfoDivider()
-                DeviceInfoRow("Subnet Mask", sys?.netmask?.ifBlank { "255.255.255.0" } ?: "255.255.255.0")
+                DeviceInfoRow("Subnet Mask", sys?.netmask?.ifBlank { "Not reported" } ?: "Not reported")
                 DeviceInfoDivider()
-                DeviceInfoRow("Network Type", sys?.nettype ?: "DHCP")
+                DeviceInfoRow("Network Type", sys?.nettype?.ifBlank { "Not reported" } ?: "Not reported")
                 DeviceInfoDivider()
-                DeviceInfoRow("Network Device", sys?.netdevice ?: "eth0")
+                DeviceInfoRow("Network Device", sys?.netdevice?.ifBlank { "Not reported" } ?: "Not reported")
             }
 
             // ── Firmware & OS ──
             DeviceSectionLabel("Firmware & OS")
             SettingsPanel(contentPadding = PaddingValues(horizontal = 16.dp)) {
-                DeviceInfoRow("Filesystem Version", sys?.filesystemVersion ?: "FR-1.17(250624-S19k Pro)")
+                DeviceInfoRow("Filesystem Version", sys?.filesystemVersion?.ifBlank { "Not reported" } ?: "Not reported")
                 DeviceInfoDivider()
-                DeviceInfoRow("Kernel Version", sys?.kernelVersion ?: "Linux 4.9.113 SMP")
+                DeviceInfoRow("Kernel Version", sys?.kernelVersion?.ifBlank { "Not reported" } ?: "Not reported")
                 DeviceInfoDivider()
-                DeviceInfoRow("System Mode", sys?.systemMode ?: "GNU/Linux")
+                DeviceInfoRow("System Mode", sys?.systemMode?.ifBlank { "Not reported" } ?: "Not reported")
                 DeviceInfoDivider()
-                DeviceInfoRow("Firmware Type", sys?.firmwareType ?: "Release")
+                DeviceInfoRow("Firmware Type", sys?.firmwareType?.ifBlank { "Not reported" } ?: "Not reported")
             }
 
             Spacer(modifier = Modifier.height(20.dp))

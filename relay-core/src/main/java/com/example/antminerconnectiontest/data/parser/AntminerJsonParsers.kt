@@ -359,10 +359,12 @@ object AntminerJsonParsers {
     private fun rateDivisor(unit: String?): Double {
         val u = unit?.uppercase()?.replace(" ", "") ?: return 1000.0
         return when {
+            u.startsWith("EH") -> 0.000001
+            u.startsWith("PH") -> 0.001
             u.startsWith("TH") -> 1.0
             u.startsWith("MH") -> 1_000_000.0
             u.startsWith("KH") -> 1_000_000_000.0
-            u.startsWith("PH") -> 0.001
+            u.startsWith("H/") || u == "H" -> 1_000_000_000_000.0
             else -> 1000.0 // GH/s, and anything unrecognised
         }
     }
@@ -378,9 +380,10 @@ object AntminerJsonParsers {
 
     private fun parseGhsField(obj: JSONObject, vararg keys: String): Double {
         for (key in keys) {
-            if (obj.has(key)) {
-                val v = parseGhsValue(obj.opt(key))
-                if (v > 0.0) return v
+            if (obj.has(key) && !obj.isNull(key)) {
+                val raw = obj.opt(key)
+                if (raw is String && raw.isBlank()) continue
+                return parseGhsValue(raw)
             }
         }
         return 0.0
@@ -400,8 +403,10 @@ object AntminerJsonParsers {
             val itemType = item.optString("type", "")
             if (types.any { it.equals(itemType, ignoreCase = true) }) {
                 val status = item.optString("status", "")
-                val code = item.optInt("code", 0)
-                return status.equals("s", ignoreCase = true) || status.equals("OK", ignoreCase = true) || code == 0
+                if (status.isNotBlank()) {
+                    return status.equals("s", ignoreCase = true) || status.equals("OK", ignoreCase = true)
+                }
+                return item.has("code") && item.optInt("code", -1) == 0
             }
         }
         return true
@@ -414,7 +419,7 @@ object AntminerJsonParsers {
                 return when (value) {
                     is Boolean -> value
                     is String -> value.equals("OK", ignoreCase = true) || value.equals("s", ignoreCase = true) || value.equals("Normal", ignoreCase = true) || value.equals("true", ignoreCase = true)
-                    is Number -> value.toInt() == 1 || value.toInt() == 0
+                    is Number -> value.toInt() == 1
                     else -> true
                 }
             }
@@ -427,12 +432,17 @@ object AntminerJsonParsers {
         when (value) {
             is JSONArray -> {
                 for (i in 0 until value.length()) {
-                    val num = value.optInt(i, -1)
-                    if (num != -1) result.add(num)
+                    if (!value.isNull(i)) {
+                        val raw = value.opt(i)
+                        when (raw) {
+                            is Number -> result.add(raw.toInt())
+                            is String -> raw.trim().toIntOrNull()?.let { result.add(it) }
+                        }
+                    }
                 }
             }
             is String -> {
-                value.split(",", " ", "-").forEach { s ->
+                value.split(",", " ").forEach { s ->
                     s.trim().toIntOrNull()?.let { result.add(it) }
                 }
             }

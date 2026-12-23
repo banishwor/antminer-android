@@ -31,13 +31,30 @@ object LiteState {
 
     // --- Engine status (written by the service's RelayStatusListener) -------
 
+    private const val KEY_STATUS_UPDATED_ELAPSED_MS = "status_updated_elapsed_ms"
+    private const val KEY_SERVICE_STARTED_ELAPSED_MS = "service_started_elapsed_ms"
+    private val OUTCOMES_LOCK = Any()
+
     fun saveStatus(context: Context, title: String, content: String) {
         prefs(context).edit()
             .putString(KEY_STATUS_TITLE, title)
             .putString(KEY_STATUS_CONTENT, content)
             .putLong(KEY_STATUS_UPDATED_MS, System.currentTimeMillis())
+            .putLong(KEY_STATUS_UPDATED_ELAPSED_MS, android.os.SystemClock.elapsedRealtime())
             .apply()
     }
+
+    fun markServiceStarted(context: Context) {
+        prefs(context).edit()
+            .putLong(KEY_SERVICE_STARTED_ELAPSED_MS, android.os.SystemClock.elapsedRealtime())
+            .commit()
+    }
+
+    fun statusUpdatedElapsedMs(context: Context): Long =
+        prefs(context).getLong(KEY_STATUS_UPDATED_ELAPSED_MS, 0L)
+
+    fun serviceStartedElapsedMs(context: Context): Long =
+        prefs(context).getLong(KEY_SERVICE_STARTED_ELAPSED_MS, 0L)
 
     /** (title, content, updated epoch ms) as last reported by the engine. */
     fun loadStatus(context: Context): Triple<String?, String?, Long> {
@@ -65,13 +82,6 @@ object LiteState {
     }
 
     // --- Per-miner poll outcomes (v0.1.2) -------------------------------------
-    //
-    // The latest engine outcome per miner host, as one JSON object:
-    // { "<host>": {"s": "<MinerPollState>", "h": <TH/s>, "t": <epoch ms>} }.
-    // Written by the service (via LiteRelayStorage.reportMinerOutcome),
-    // read by the Saved miners list so every entry shows its live state
-    // — including an entry saved as unreachable flipping to Connected
-    // on its own once a later cycle reaches the miner.
 
     /** One miner's stored outcome, as read back for the UI. */
     data class StoredOutcome(
@@ -82,7 +92,7 @@ object LiteState {
         val detail: String = ""
     )
 
-    fun saveMinerOutcome(context: Context, host: String, outcome: MinerPollOutcome) {
+    fun saveMinerOutcome(context: Context, key: String, outcome: MinerPollOutcome) = synchronized(OUTCOMES_LOCK) {
         val p = prefs(context)
         val root = try {
             JSONObject(p.getString(KEY_MINER_OUTCOMES, null) ?: "{}")
@@ -94,7 +104,7 @@ object LiteState {
         entry.put("h", outcome.hashrateTh)
         entry.put("t", outcome.atMs)
         entry.put("d", outcome.detail)
-        root.put(host, entry)
+        root.put(key, entry)
         p.edit().putString(KEY_MINER_OUTCOMES, root.toString()).apply()
     }
 

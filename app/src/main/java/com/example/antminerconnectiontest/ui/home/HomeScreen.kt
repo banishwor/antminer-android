@@ -436,7 +436,7 @@ fun HomeScreen(
                 // Footer sync line.
                 val footerText = when {
                     heroSnapshot != null ->
-                        "Cloud sync: ${heroSnapshot.lastUpdated.ifBlank { timeFormatter.format(Date()) }} • via relay"
+                        "Cloud sync: ${heroSnapshot.lastUpdated.ifBlank { "Unknown time" }} • via relay"
                     data != null && profile != null ->
                         "Last sync: ${timeFormatter.format(Date(data.lastUpdated))} • Polling 15s"
                     profile != null -> "Connecting..."

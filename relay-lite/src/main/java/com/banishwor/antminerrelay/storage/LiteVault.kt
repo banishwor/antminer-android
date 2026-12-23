@@ -91,11 +91,13 @@ object LiteVault {
         return String(decCipher.doFinal(ciphertext), Charsets.UTF_8)
     }
 
+    private val KEY_LOCK = Any()
+
     @Suppress("DEPRECATION") // KeyPairGeneratorSpec is THE API 22 way; its replacement starts at 23.
-    private fun ensureRsaKeyPair(context: Context): PublicKey {
+    private fun ensureRsaKeyPair(context: Context): PublicKey = synchronized(KEY_LOCK) {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         if (keyStore.containsAlias(KEY_ALIAS)) {
-            return keyStore.getCertificate(KEY_ALIAS).publicKey
+            return@synchronized keyStore.getCertificate(KEY_ALIAS).publicKey
         }
         val start = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
         val end = Calendar.getInstance().apply { add(Calendar.YEAR, 30) }
@@ -108,6 +110,6 @@ object LiteVault {
             .build()
         val kpg = java.security.KeyPairGenerator.getInstance("RSA", "AndroidKeyStore")
         kpg.initialize(spec)
-        return kpg.generateKeyPair().public
+        return@synchronized kpg.generateKeyPair().public
     }
 }

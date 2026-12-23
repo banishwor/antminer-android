@@ -63,7 +63,7 @@ object LiveIdentity {
     ) {
         /** True when a reading may be attributed to the expected identity. */
         val isProven: Boolean
-            get() = decision == Decision.VERIFIED || decision == Decision.LEARN
+            get() = decision == Decision.VERIFIED || (decision == Decision.LEARN && !actualWorker.isNullOrBlank())
     }
 
     /** Outcome of a user-initiated manual identity check (v0.5.7). */
@@ -106,11 +106,16 @@ object LiveIdentity {
     }
 
     /**
-     * The worker identity a pools response proves: the first non-blank
-     * pool user, trimmed, or null when the response carries none.
+     * The worker identity a pools response proves: the highest-priority
+     * (lowest priority number) non-blank pool user, trimmed, or null when
+     * the response carries none.
      */
     fun poolWorker(pools: List<MinerPool>): String? =
-        pools.firstOrNull { it.user.isNotBlank() }?.user?.trim()?.takeIf { it.isNotBlank() }
+        pools
+            .sortedBy { it.priority }
+            .firstOrNull { it.user.isNotBlank() }
+            ?.user?.trim()
+            ?.takeIf { it.isNotBlank() }
 
     /**
      * Decides whether a live response fetched for a profile expecting

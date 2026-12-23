@@ -89,9 +89,11 @@ fun RelayOnlyScreen(
     // Keep the displayed upload state fresh while this screen sits
     // open: re-read the relay's persisted report periodically. This
     // only reads state — it changes no sync or polling cadence.
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(15_000L)
+            nowMs = System.currentTimeMillis()
             onRefreshStatus()
         }
     }
@@ -102,7 +104,7 @@ fun RelayOnlyScreen(
         relayEnabled = relayEnabled,
         minersEmpty = miners.isEmpty(),
         lastUploadAtMs = lastUploadAtMs,
-        nowMs = System.currentTimeMillis()
+        nowMs = nowMs
     )
     val isRelaying = visible.statusWord == "Relaying"
 

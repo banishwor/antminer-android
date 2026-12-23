@@ -55,6 +55,7 @@ class MinerStorageManager(context: Context) : RelayStorage {
         private const val KEYSTORE_ALIAS = "antminer_profiles_key"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
+        private val PROFILE_LOCK = Any()
     }
 
     // --- Credential encryption (Android Keystore, AES-256-GCM) ---------------
@@ -98,19 +99,28 @@ class MinerStorageManager(context: Context) : RelayStorage {
         return value != null && value.startsWith(ENCRYPTED_PREFIX)
     }
 
-    override fun loadSavedProfiles(): List<MinerProfile> {
-        val stored = prefs.getString(KEY_PROFILES, null) ?: return emptyList()
+    @Volatile
+    private var lastDecryptFailed: Boolean = false
+
+    override fun loadSavedProfiles(): List<MinerProfile> = synchronized(PROFILE_LOCK) {
+        val stored = prefs.getString(KEY_PROFILES, null) ?: run {
+            lastDecryptFailed = false
+            return@synchronized emptyList()
+        }
 
         val encrypted = isEncryptedPayload(stored)
         val jsonString = if (encrypted) {
             try {
-                decryptFromString(stored)
+                decryptFromString(stored).also { lastDecryptFailed = false }
             } catch (e: Exception) {
-                // Never fall back to parsing ciphertext as plaintext.
+                // Never fall back to parsing ciphertext as plaintext, and block
+                // subsequent saves from overwriting this unreadable blob.
+                lastDecryptFailed = true
                 e.printStackTrace()
-                return emptyList()
+                return@synchronized emptyList()
             }
         } else {
+            lastDecryptFailed = false
             stored
         }
 
@@ -146,10 +156,27 @@ class MinerStorageManager(context: Context) : RelayStorage {
             // Transparent migration: rewrite legacy plaintext entries encrypted.
             saveProfiles(list)
         }
-        return list
+        return@synchronized list
     }
 
-    override fun saveProfiles(profiles: List<MinerProfile>) {
+    override fun updateProfiles(transform: (List<MinerProfile>) -> List<MinerProfile>): List<MinerProfile> =
+        synchronized(PROFILE_LOCK) {
+            val current = loadSavedProfiles()
+            if (lastDecryptFailed) {
+                return@synchronized current
+            }
+            val updated = transform(current)
+            if (updated != current) {
+                saveProfiles(updated)
+            }
+            updated
+        }
+
+    override fun saveProfiles(profiles: List<MinerProfile>) = synchronized(PROFILE_LOCK) {
+        if (lastDecryptFailed) {
+            // Refuse to overwrite an encrypted blob that failed to decrypt.
+            return@synchronized
+        }
         try {
             val array = JSONArray()
             profiles.forEach { profile ->
@@ -171,12 +198,11 @@ class MinerStorageManager(context: Context) : RelayStorage {
             val stored = try {
                 encryptToString(json)
             } catch (e: Exception) {
-                // Keystore unavailable (should not happen on a real device):
-                // keep the app functional rather than dropping the profiles.
+                // Fail closed: never persist plaintext credentials on disk.
                 e.printStackTrace()
-                json
+                return@synchronized
             }
-            prefs.edit().putString(KEY_PROFILES, stored).apply()
+            prefs.edit().putString(KEY_PROFILES, stored).commit()
         } catch (e: Exception) {
             e.printStackTrace()
         }

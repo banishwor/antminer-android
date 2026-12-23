@@ -36,10 +36,14 @@ class MinerRelayService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, MinerRelayService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (_: Exception) {
+                // Background start restrictions on Android 12+ must not crash the app.
             }
         }
 
@@ -69,6 +73,13 @@ class MinerRelayService : Service() {
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15/16 enforces a 6h/24h runtime cap on dataSync FGS.
+        // Stop cleanly instead of crashing when the cap expires.
+        engineJob?.cancel()
+        stopSelf(startId)
+    }
+
     private fun isWifiConnected(): Boolean {
         return try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return false
@@ -81,7 +92,7 @@ class MinerRelayService : Service() {
     }
 
     private fun startRelayLoop() {
-        engineJob?.cancel()
+        if (engineJob?.isActive == true) return
         engineJob = engine.start(serviceScope)
     }
 
@@ -118,19 +129,16 @@ class MinerRelayService : Service() {
             .build()
     }
 
-    // The last notification actually posted (v0.3.1): standby states
-    // repeat the identical title/content for hours (e.g. "0 Miners
-    // Online" overnight) — re-posting the same notification every
-    // 30 s cycle only churns the notification pipeline, so identical
-    // repeats are skipped. Anything that changes the text (miner
-    // count, hashrate, sync time, error) posts as before.
+    private val notificationLock = Any()
     private var lastNotificationTitle: String? = null
     private var lastNotificationContent: String? = null
 
     private fun updateNotification(title: String, content: String) {
-        if (title == lastNotificationTitle && content == lastNotificationContent) return
-        lastNotificationTitle = title
-        lastNotificationContent = content
+        synchronized(notificationLock) {
+            if (title == lastNotificationTitle && content == lastNotificationContent) return
+            lastNotificationTitle = title
+            lastNotificationContent = content
+        }
         val manager = getSystemService(NotificationManager::class.java)
         manager?.notify(NOTIFICATION_ID, buildNotification(title, content))
     }

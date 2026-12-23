@@ -30,6 +30,20 @@ interface RelayStorage {
     fun saveProfiles(profiles: List<MinerProfile>)
 
     /**
+     * Atomically reads, transforms, and persists saved profiles under the
+     * implementation's lock so concurrent UI and background updates never
+     * clobber each other.
+     */
+    fun updateProfiles(transform: (List<MinerProfile>) -> List<MinerProfile>): List<MinerProfile> {
+        val current = loadSavedProfiles()
+        val updated = transform(current)
+        if (updated != current) {
+            saveProfiles(updated)
+        }
+        return updated
+    }
+
+    /**
      * The relay's own report of itself: last successful upload time
      * (null keeps the stored one) and last upload error (null clears
      * it). The relay-only status screen reads this back.

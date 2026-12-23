@@ -66,6 +66,7 @@ class LiteRelayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         LiteState.bumpServiceStarts(applicationContext)
         LiteState.setServiceRunning(applicationContext, true)
+        LiteState.markServiceStarted(applicationContext)
 
         val (title, content, _) = LiteState.loadStatus(applicationContext)
         startForeground(
@@ -80,7 +81,7 @@ class LiteRelayService : Service() {
     }
 
     private fun startRelayLoop() {
-        engineJob?.cancel()
+        if (engineJob?.isActive == true) return
         engineJob = engine.start(serviceScope)
     }
 

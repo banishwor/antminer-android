@@ -485,7 +485,7 @@ class DashboardViewModel(
                     if (rate > 0.0 && _uiState.value.activeProfile != null) {
                         multiMinerPoller.updateHashrate(_uiState.value.activeProfile!!.id, rate)
                     }
-                } else if (data != null && !data.isOnline && isWifiConnected()) {
+                } else if (data != null && !data.isOnline && isWifiConnected() && _uiState.value.identityMismatch == null) {
                     triggerDynamicIpSelfHealing()
                 }
             }
@@ -513,10 +513,9 @@ class DashboardViewModel(
         }
 
         // Auto-save any profile updates (e.g. newly captured workerName or MAC).
-        // The repository only fires this for the currently active profile, but
-        // guard here too: an auto-capture must never switch the visible miner.
+        // Never let an auto-capture steal the active profile pointer.
         repository.onProfileAutoUpdated = { updated ->
-            profileManager.saveOrUpdateProfile(updated)
+            profileManager.saveOrUpdateProfile(updated, setActive = false)
             if (_uiState.value.activeProfile?.id == updated.id) {
                 _uiState.update { it.copy(activeProfile = updated) }
             }
@@ -818,9 +817,11 @@ class DashboardViewModel(
         //    any manual step. Throttled inside runAutoConnect.
         runAutoConnect()
 
-        // 3. Upload local miners — only when the Relay switch is ON and
-        //    connected to Wi-Fi.
-        if (cfg.isSyncEnabled && isWifiConnected()) {
+        // 3. Upload local miners — only when the Relay switch is ON,
+        //    connected to Wi-Fi, and the background MinerRelayService is NOT
+        //    already handling uploads (single writer prevents stripped
+        //    foreground snapshots from racing the 24/7 relay service).
+        if (cfg.isSyncEnabled && !cfg.isBackgroundServiceEnabled && isWifiConnected()) {
             val localProfiles = profileManager.savedProfiles.value
             val currentData = repository.dashboardData.value
             val isLocalOnline = currentData?.isOnline == true
@@ -1037,9 +1038,18 @@ class DashboardViewModel(
         }
     }
 
+    /** True when the active local profile is live on Wi-Fi (including merged miners opened from a snapshot row). */
+    private fun isActiveLocalMinerLive(): Boolean {
+        val state = _uiState.value
+        val activeId = state.activeProfile?.id ?: return false
+        return isWifiConnected() &&
+            state.dashboardData?.isOnline == true &&
+            state.dashboardData.profileId == activeId
+    }
+
     fun selectDashboardTab(tab: DashboardTab) {
         _uiState.update { it.copy(selectedTab = tab) }
-        val isLocalOnline = isWifiConnected() && _uiState.value.dashboardData?.isOnline == true && _uiState.value.selectedRemoteMiner == null
+        val isLocalOnline = isActiveLocalMinerLive()
         if (tab == DashboardTab.LOGS && isLocalOnline) {
             val activeId = _uiState.value.activeProfile?.id
             val dailyMinerMismatch = _uiState.value.dailyAnalysisState.loadedForMinerId != activeId
@@ -1055,7 +1065,7 @@ class DashboardViewModel(
 
     fun selectLogsTab(tab: LogsTab) {
         _uiState.update { it.copy(selectedLogsTab = tab) }
-        val isLocalOnline = isWifiConnected() && _uiState.value.dashboardData?.isOnline == true && _uiState.value.selectedRemoteMiner == null
+        val isLocalOnline = isActiveLocalMinerLive()
         val activeId = _uiState.value.activeProfile?.id
         val dailyMinerMismatch = _uiState.value.dailyAnalysisState.loadedForMinerId != activeId
 
@@ -1071,7 +1081,7 @@ class DashboardViewModel(
     }
 
     fun fetchCurrentLog(forceRefresh: Boolean = false) {
-        val isLocalOnline = isWifiConnected() && _uiState.value.dashboardData?.isOnline == true && _uiState.value.selectedRemoteMiner == null
+        val isLocalOnline = isActiveLocalMinerLive()
         if (!isLocalOnline && !forceRefresh) return
         if (!forceRefresh && _uiState.value.currentLogText != null) return
 
@@ -1102,7 +1112,7 @@ class DashboardViewModel(
     }
 
     fun fetchHistoryLog(forceRefresh: Boolean = false) {
-        val isLocalOnline = isWifiConnected() && _uiState.value.dashboardData?.isOnline == true && _uiState.value.selectedRemoteMiner == null
+        val isLocalOnline = isActiveLocalMinerLive()
         if (!isLocalOnline && !forceRefresh) return
         if (!forceRefresh && _uiState.value.historyLogText != null) return
 
@@ -1142,7 +1152,7 @@ class DashboardViewModel(
 
     fun loadDailyAnalysisDates(forceRefresh: Boolean = false) {
         val profile = _uiState.value.activeProfile ?: return
-        val isLocalOnline = isWifiConnected() && _uiState.value.dashboardData?.isOnline == true && _uiState.value.selectedRemoteMiner == null
+        val isLocalOnline = isActiveLocalMinerLive()
         val minerChanged = _uiState.value.dailyAnalysisState.loadedForMinerId != profile.id
 
         if (!isLocalOnline && !forceRefresh && !minerChanged) return
@@ -1939,6 +1949,12 @@ class DashboardViewModel(
 
     fun deleteSavedProfile(profileId: String) {
         profileManager.removeProfile(profileId)
+        _uiState.update {
+            it.copy(
+                identityChecks = it.identityChecks - profileId,
+                identityRenameMessage = null
+            )
+        }
         if (_uiState.value.activeProfile?.id == profileId) {
             val remaining = profileManager.getActiveProfile()
             if (remaining != null) {
@@ -1984,7 +2000,9 @@ class DashboardViewModel(
             it.copy(
                 selectedScannerMiner = miner,
                 scannerUsernameInput = "root",
-                scannerPasswordInput = "root"
+                scannerPasswordInput = "root",
+                isScannerPasswordVisible = false,
+                setupForm = it.setupForm.copy(errorMessage = null)
             )
         }
     }
@@ -2051,14 +2069,16 @@ class DashboardViewModel(
                     password = result.effectivePassword,
                     cachedModel = result.modelName
                 )
-                profileManager.saveOrUpdateProfile(profile)
+                profileManager.saveOrUpdateProfile(profile, setActive = true, preserveExistingPassword = false)
                 val persisted = profileManager.getActiveProfile() ?: profile
                 repository.setActiveProfile(persisted)
                 repository.refreshDashboardData()
                 _uiState.update {
                     it.copy(
                         activeProfile = persisted,
-                        setupForm = it.setupForm.copy(isVerifying = false),
+                        selectedRemoteMiner = null,
+                        identityRenameMessage = null,
+                        setupForm = it.setupForm.copy(isVerifying = false, errorMessage = null),
                         isLocalSetupOpen = false,
                         selectedTab = DashboardTab.HOME,
                         currentLogText = null,
@@ -2106,14 +2126,16 @@ class DashboardViewModel(
                     password = result.effectivePassword,
                     cachedModel = result.modelName
                 )
-                profileManager.saveOrUpdateProfile(profile)
+                profileManager.saveOrUpdateProfile(profile, setActive = true, preserveExistingPassword = false)
                 val persisted = profileManager.getActiveProfile() ?: profile
                 repository.setActiveProfile(persisted)
                 repository.refreshDashboardData()
                 _uiState.update {
                     it.copy(
                         activeProfile = persisted,
-                        setupForm = it.setupForm.copy(isVerifying = false),
+                        selectedRemoteMiner = null,
+                        identityRenameMessage = null,
+                        setupForm = it.setupForm.copy(isVerifying = false, errorMessage = null),
                         selectedScannerMiner = null,
                         isLocalSetupOpen = false,
                         selectedTab = DashboardTab.HOME,
@@ -2392,8 +2414,12 @@ class DashboardViewModel(
                     // Refresh so a found miner flips LIVE, and sync so
                     // the sheet learns the new address on the next
                     // relay cycle.
-                    if (activeProfileMoved) {
-                        profileManager.getActiveProfile()?.let { selectSavedProfile(it) }
+                    if (activeProfileMoved && previousActiveId != null) {
+                        val original = profileManager.savedProfiles.value.firstOrNull { it.id == previousActiveId }
+                        if (original != null) {
+                            profileManager.selectProfile(original.id)
+                            selectSavedProfile(original)
+                        }
                     } else {
                         if (previousActiveId != null &&
                             profileManager.getActiveProfile()?.id != previousActiveId
@@ -2593,6 +2619,8 @@ class DashboardViewModel(
         repository.disconnect()
         _uiState.update {
             it.copy(
+                selectedRemoteMiner = null,
+                identityRenameMessage = null,
                 selectedTab = DashboardTab.HOME,
                 isLocalSetupOpen = false,
                 setupForm = SetupFormState(),

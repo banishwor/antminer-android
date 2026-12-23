@@ -45,6 +45,10 @@ class MultiMinerPoller(
                         // Wholesale replacement: profiles whose identity
                         // is not proven this cycle lose any stale rate.
                         _minerHashrates.value = pollRates(profiles)
+                    } else if (_minerHashrates.value.isNotEmpty()) {
+                        // Drop deleted/inactive miners when fleet shrinks to 0 or 1.
+                        val liveIds = profiles.map { it.id }.toSet()
+                        _minerHashrates.update { current -> current.filterKeys { it in liveIds } }
                     }
                 } else {
                     _minerHashrates.value = emptyMap()
@@ -57,12 +61,6 @@ class MultiMinerPoller(
     /**
      * One identity-verified race poll: profile id → hashrate (TH/s) for
      * every profile whose machine PROVED its identity this cycle.
-     * Profiles sharing one host are probed once (with the first
-     * profile's credentials — one physical endpoint answers) and the
-     * reading goes to at most one of them: the one whose worker the
-     * answering miner reported. When identity cannot be proven for a
-     * known-worker profile (different worker answered, pools unreadable),
-     * that profile gets no rate.
      */
     internal suspend fun pollRates(profiles: List<MinerProfile>): Map<String, Double> {
         val byHost = profiles.groupBy { it.host.trim() }
@@ -70,33 +68,24 @@ class MultiMinerPoller(
         withContext(Dispatchers.IO) {
             val probed = byHost.values.map { group ->
                 async {
-                    val probe = group.first()
-                    val summary = readApi.getSummary(probe).getOrNull()
-                    if (summary == null) {
-                        null
-                    } else {
+                    for (probe in group) {
+                        val summary = readApi.getSummary(probe).getOrNull() ?: continue
                         val rate = summary.hashrate5s.takeIf { it > 0.0 }
                             ?: summary.hashrateAvg
                         val pools = readApi.getPools(probe).getOrNull()
-                        Triple(group, rate, pools)
+                        return@async Triple(group, rate, pools)
                     }
+                    null
                 }
             }.awaitAll()
             for (result in probed) {
                 val (group, rate, pools) = result ?: continue
                 if (group.size == 1) {
                     val profile = group.single()
-                    // A known worker must be proven by the endpoint's
-                    // own pools; a profile that has not learned its
-                    // worker yet has no identity a reading could
-                    // contradict (the learn case).
                     if (LiveIdentity.decide(profile.workerName, pools.orEmpty()).isProven) {
                         out[profile.id] = rate
                     }
                 } else {
-                    // Shared address: route the one physical reading to
-                    // the profile whose worker the answering miner
-                    // proved — never to both, never on a guess.
                     val actual = pools?.let { LiveIdentity.poolWorker(it) } ?: continue
                     val actualNorm = MinerMerge.normalizeWorkerName(actual)
                     if (actualNorm.isBlank()) continue
@@ -116,8 +105,6 @@ class MultiMinerPoller(
     }
 
     fun updateHashrate(profileId: String, hashrateTh: Double) {
-        val current = _minerHashrates.value.toMutableMap()
-        current[profileId] = hashrateTh
-        _minerHashrates.value = current
+        _minerHashrates.update { current -> current + (profileId to hashrateTh) }
     }
 }

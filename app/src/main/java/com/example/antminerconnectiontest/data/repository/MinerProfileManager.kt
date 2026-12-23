@@ -35,22 +35,15 @@ class MinerProfileManager(
         }
     }
 
-    fun saveOrUpdateProfile(profile: MinerProfile) {
-        var mergedId = profile.id
-        _savedProfiles.update { currentList ->
-            // Match by unique ID, by workerName, or — only when NEITHER
-            // side knows a worker name — by (host + location).
-            //
-            // Identity safeguard (v0.5.3): when both profiles carry
-            // non-blank worker names and they DIFFER, they are different
-            // machines and must NEVER merge — not even via the common
-            // host + "Default Location" pair. Private IPs repeat across
-            // sites (banishwor.001 and bishambhor.001 can both live at
-            // 192.168.1.2), so an address must never override a proven
-            // worker identity. Worker comparisons are normalised
-            // (trim + case-insensitive), so a DHCP move of the same
-            // worker still merges and updates the address.
-            val incomingWorker = MinerMerge.normalizeWorkerName(profile.workerName)
+    fun saveOrUpdateProfile(
+        profile: MinerProfile,
+        setActive: Boolean = true,
+        preserveExistingPassword: Boolean = true
+    ) {
+        val incomingWorker = MinerMerge.normalizeWorkerName(profile.workerName)
+        var resultId = profile.id
+        while (true) {
+            val currentList = _savedProfiles.value
             val existingIndex = currentList.indexOfFirst { existing ->
                 val existingWorker = MinerMerge.normalizeWorkerName(existing.workerName)
                 when {
@@ -66,7 +59,7 @@ class MinerProfileManager(
                     else -> false
                 }
             }
-            if (existingIndex >= 0) {
+            val nextList = if (existingIndex >= 0) {
                 val existing = currentList[existingIndex]
                 val merged = profile.copy(
                     id = existing.id,
@@ -74,39 +67,55 @@ class MinerProfileManager(
                     location = if (profile.location.isNotBlank() && profile.location != "Default Location") profile.location else existing.location,
                     workerName = if (profile.workerName.isNotBlank()) profile.workerName else existing.workerName,
                     macAddress = if (profile.macAddress.isNotBlank()) profile.macAddress else existing.macAddress,
-                    password = if (profile.password.isNotBlank() && profile.password != "root") profile.password else existing.password
+                    password = when {
+                        !preserveExistingPassword && profile.password.isNotBlank() -> profile.password
+                        profile.password.isNotBlank() && profile.password != "root" -> profile.password
+                        else -> existing.password
+                    }
                 )
-                mergedId = merged.id
+                resultId = merged.id
                 currentList.toMutableList().apply {
                     this[existingIndex] = merged
                 }
             } else {
+                resultId = profile.id
                 currentList + profile
             }
+            if (_savedProfiles.compareAndSet(currentList, nextList)) {
+                break
+            }
         }
-        // The active id must be the MERGED profile's id. This previously stored
-        // the incoming profile's id, which a merge discards — getActiveProfile()
-        // then found no saved profile with that id and returned null.
-        _activeProfileId.value = mergedId
+        if (setActive || _activeProfileId.value == null) {
+            _activeProfileId.value = resultId
+        }
         persist()
     }
 
     fun updateProfileHostByWorkerName(workerName: String, newHost: String): MinerProfile? {
-        if (workerName.isBlank() || newHost.isBlank()) return null
-        var updatedProfile: MinerProfile? = null
-        _savedProfiles.update { currentList ->
-            currentList.map {
-                if (it.workerName == workerName) {
+        val targetNorm = MinerMerge.normalizeWorkerName(workerName)
+        if (targetNorm.isBlank() || newHost.isBlank()) return null
+        var result: MinerProfile? = null
+        while (true) {
+            val currentList = _savedProfiles.value
+            var candidate: MinerProfile? = null
+            val nextList = currentList.map {
+                if (MinerMerge.normalizeWorkerName(it.workerName) == targetNorm) {
                     val updated = it.copy(host = newHost, lastConnected = System.currentTimeMillis())
-                    updatedProfile = updated
+                    candidate = updated
                     updated
                 } else {
                     it
                 }
             }
+            if (_savedProfiles.compareAndSet(currentList, nextList)) {
+                result = candidate
+                break
+            }
         }
-        persist()
-        return updatedProfile
+        if (result != null) {
+            persist()
+        }
+        return result
     }
 
     /**

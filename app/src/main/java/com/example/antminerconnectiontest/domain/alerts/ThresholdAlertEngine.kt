@@ -48,8 +48,18 @@ object ThresholdAlertEngine {
         // 2. Fan RPM Alerts
         val fans = data.stats?.fans ?: emptyList()
         if (fans.isNotEmpty()) {
-            val lowFans = fans.filter { it.rpm < 3000 }
-            if (lowFans.isNotEmpty()) {
+            val stoppedFans = fans.filter { it.rpm <= 0 }
+            val lowFans = fans.filter { it.rpm in 1..2999 }
+            if (stoppedFans.isNotEmpty()) {
+                alerts.add(
+                    MinerAlert(
+                        id = "fan_stopped",
+                        title = "Fan Stopped Critical Alert",
+                        description = "${stoppedFans.size} fan(s) stopped (0 RPM).",
+                        severity = AlertSeverity.CRITICAL
+                    )
+                )
+            } else if (lowFans.isNotEmpty()) {
                 alerts.add(
                     MinerAlert(
                         id = "fan_low",
@@ -65,9 +75,6 @@ object ThresholdAlertEngine {
         val summary = data.summary
         if (summary != null && summary.hashrateIdeal > 0) {
             if (summary.hashrate5s <= 0.0) {
-                // The old condition required hashrate5s > 0, so a miner whose
-                // chains stopped hashing entirely (0 TH/s while "online")
-                // never produced any alert.
                 alerts.add(
                     MinerAlert(
                         id = "hashrate_stopped",
@@ -83,7 +90,7 @@ object ThresholdAlertEngine {
                         MinerAlert(
                             id = "hashrate_drop",
                             title = "Hashrate Below Target",
-                            description = "Current rate (${String.format("%.1f", summary.hashrate5s)} TH/s) is >20% below ideal target.",
+                            description = "Current rate (${String.format(java.util.Locale.US, "%.1f", summary.hashrate5s)} TH/s) is >20% below ideal target.",
                             severity = AlertSeverity.WARNING
                         )
                     )
@@ -92,7 +99,7 @@ object ThresholdAlertEngine {
         }
 
         // 4. Primary Pool Offline Alert
-        val primaryPool = data.pools.firstOrNull { it.priority == 0 }
+        val primaryPool = data.pools.firstOrNull { it.priority == 0 } ?: data.pools.minByOrNull { it.priority }
         if (primaryPool != null && !primaryPool.status.equals("Alive", ignoreCase = true)) {
             alerts.add(
                 MinerAlert(
@@ -106,10 +113,10 @@ object ThresholdAlertEngine {
 
         // 5. Native Warnings from miner warning.cgi
         if (data.warnings.hasWarnings) {
-            data.warnings.activeWarnings.forEachIndexed { index, msg ->
+            data.warnings.activeWarnings.forEach { msg ->
                 alerts.add(
                     MinerAlert(
-                        id = "miner_native_warning_$index",
+                        id = "miner_native_warning_${msg.trim().lowercase().hashCode()}",
                         title = "Miner Hardware Alert",
                         description = msg,
                         severity = AlertSeverity.WARNING
