@@ -192,7 +192,9 @@ data class AppUiState(
     val updatePromptDismissedTag: String? = null,
     val isCheckingForUpdate: Boolean = false,
     /** Result line for the manual "Check for updates" entry. */
-    val updateCheckMessage: String? = null
+    val updateCheckMessage: String? = null,
+    val diagnosisGuard: com.example.antminerconnectiontest.domain.diagnosis.DiagnosisGuardUiState =
+        com.example.antminerconnectiontest.domain.diagnosis.DiagnosisGuardUiState()
 )
 
 class DashboardViewModel(
@@ -219,6 +221,27 @@ class DashboardViewModel(
         cloudSyncManager = CloudSyncManager(),
         analysisStorage = DailyAnalysisStorageManager(application)
     )
+
+    private val diagnosisCoordinator = runCatching {
+        com.example.antminerconnectiontest.domain.diagnosis.MinerDiagnosisCoordinator.getInstance(application)
+    }.getOrElse {
+        com.example.antminerconnectiontest.domain.diagnosis.MinerDiagnosisCoordinator(
+            context = null,
+            readApi = com.example.antminerconnectiontest.data.api.AntminerReadApiImpl()
+        )
+    }
+
+    fun acknowledgeDiagnosisEvent(eventId: String) {
+        diagnosisCoordinator.acknowledge(eventId)
+    }
+
+    fun dismissDiagnosisPopup() {
+        diagnosisCoordinator.dismissPopup()
+    }
+
+    fun refreshNotificationPermission() {
+        diagnosisCoordinator.refreshNotificationPermission()
+    }
 
     // Constructor for testing
     constructor(
@@ -469,7 +492,14 @@ class DashboardViewModel(
             }
         }
 
-        // Observe dashboard data and evaluate alerts
+        // Mirror diagnosis guard state into UI state
+        viewModelScope.launch {
+            diagnosisCoordinator.state.collect { guardState ->
+                _uiState.update { it.copy(diagnosisGuard = guardState) }
+            }
+        }
+
+        // Observe dashboard data and evaluate alerts + diagnosis guard (no second telemetry loop)
         viewModelScope.launch {
             repository.dashboardData.collect { data ->
                 val alerts = ThresholdAlertEngine.evaluateAlerts(data)
@@ -477,6 +507,25 @@ class DashboardViewModel(
                     it.copy(
                         dashboardData = data,
                         activeAlerts = alerts
+                    )
+                }
+                val activeProf = _uiState.value.activeProfile
+                if (data != null && activeProf != null) {
+                    if (isWifiConnected() && !com.example.antminerconnectiontest.service.MinerDiagnosisService.isRunning) {
+                        runCatching {
+                            com.example.antminerconnectiontest.service.MinerDiagnosisService.start(getApplication())
+                        }
+                    }
+                    diagnosisCoordinator.onTelemetry(
+                        profile = activeProf,
+                        data = data,
+                        isWifiConnected = isWifiConnected(),
+                        identityMismatch = _uiState.value.identityMismatch
+                    )
+                } else {
+                    diagnosisCoordinator.markPaused(
+                        reason = if (!isWifiConnected()) "Guard paused — not on miner Wi-Fi" else "Guard paused — no proven local miner",
+                        workerName = activeProf?.workerName.orEmpty()
                     )
                 }
                 // Also push active rate to multiMinerPoller
